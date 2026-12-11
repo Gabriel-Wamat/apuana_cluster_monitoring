@@ -4,61 +4,81 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import html
 import json
 import os
 import platform
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import venv
-import webbrowser
 from pathlib import Path
 from typing import Callable, Optional, Union
 
 
 ROOT = Path(__file__).resolve().parent
 DASHBOARD_DIR = ROOT / "apuana" / "dashboard"
+SERVER_DIR = DASHBOARD_DIR / "server"
 DESKTOP_LAUNCHER = ROOT / "apuana" / "bin" / "desktop_launch.py"
 ICON_PNG = ROOT / "apuana" / "dashboard" / "static" / "assets" / "apuana.png"
 APP_ICON_PNG = ROOT / "apuana" / "dashboard" / "static" / "assets" / "apuana-app-icon.png"
+APP_ICON_ICO = ROOT / "apuana" / "dashboard" / "static" / "assets" / "apuana-app-icon.ico"
 REQUIREMENTS = ROOT / "requirements.txt"
+DESKTOP_REQUIREMENTS = ROOT / "requirements-desktop.txt"
 VENV_DIR = ROOT / ".venv"
 MARKER = VENV_DIR / ".apuana-monitor-deps.json"
 LAUNCHER_NAME = "Apuana Monitor"
 
+if str(DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(DASHBOARD_DIR))
+from server import platform_compat as pc  # noqa: E402  (stdlib only)
 
-def venv_python() -> Path:
-    if os.name == "nt":
-        return VENV_DIR / "Scripts" / "python.exe"
-    return VENV_DIR / "bin" / "python"
+
+def venv_python(windowed: bool = False) -> Path:
+    return pc.venv_python(VENV_DIR, windowed=windowed)
 
 
 def requirements_hash() -> str:
-    return hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()
+    return pc.requirements_hash((REQUIREMENTS, DESKTOP_REQUIREMENTS))
+
+
+def log(message: str) -> None:
+    print(f"[apuana] {message}", flush=True)
 
 
 def run(cmd: list[str], **kwargs) -> None:
     subprocess.check_call(cmd, **kwargs)
 
 
+def python_is_usable(python: Path) -> bool:
+    """Return true only when the interpreter can actually start."""
+    if not python.is_file() or not os.access(python, os.X_OK):
+        return False
+    try:
+        return pc.run_cmd([str(python), "-c", "import sys; print(sys.version_info[:2])"], timeout=8).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def system_python() -> Path:
+    candidates = [
+        Path(sys.executable),
+        Path("/opt/homebrew/bin/python3"),
+        Path("/usr/local/bin/python3"),
+    ]
+    for candidate in candidates:
+        if python_is_usable(candidate):
+            return candidate
+    found = shutil.which("python3") or shutil.which("python")
+    if found and python_is_usable(Path(found)):
+        return Path(found)
+    raise RuntimeError("Nenhum Python 3 utilizável foi encontrado no sistema.")
+
+
 def desktop_dir() -> Path:
-    if os.name == "nt":
-        return Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop"
-
-    config = Path.home() / ".config" / "user-dirs.dirs"
-    if config.exists():
-        for line in config.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("XDG_DESKTOP_DIR="):
-                raw = line.split("=", 1)[1].strip().strip('"')
-                return Path(raw.replace("$HOME", str(Path.home()))).expanduser()
-
-    return Path.home() / "Desktop"
+    return pc.desktop_dir()
 
 
 def shell_quote(value: Union[Path, str]) -> str:
@@ -395,24 +415,44 @@ def ensure_macos_launcher(target_dir: Path) -> Path:
     return app_dir
 
 
+def desktop_entry_arg(value: Union[Path, str]) -> str:
+    """Quote one Exec= argument per the freedesktop Desktop Entry spec."""
+    escaped = str(value)
+    for char in ("\\", '"', "`", "$"):
+        escaped = escaped.replace(char, "\\" + char)
+    return '"' + escaped.replace("%", "%%") + '"'
+
+
 def ensure_linux_launcher(target_dir: Path) -> Path:
-    launcher = target_dir / f"{LAUNCHER_NAME}.desktop"
-    target_dir.mkdir(parents=True, exist_ok=True)
     icon = ICON_PNG if ICON_PNG.exists() else ""
-    root = shell_quote(ROOT)
-    python = shell_quote(sys.executable)
-    launcher_py = shell_quote(DESKTOP_LAUNCHER)
-    launcher.write_text(f"""[Desktop Entry]
+    python = venv_python() if venv_python().exists() else Path(sys.executable)
+    entry = f"""[Desktop Entry]
 Type=Application
 Name={LAUNCHER_NAME}
 Comment=Open the local Apuana Monitor dashboard
-Exec=/bin/sh -c "cd {root} && nohup {python} {launcher_py} >/dev/null 2>&1 &"
+Exec={desktop_entry_arg(python)} {desktop_entry_arg(DESKTOP_LAUNCHER)}
+Path={ROOT}
 Icon={icon}
 Terminal=false
-Categories=Utility;
+Categories=Utility;Development;
 StartupNotify=false
-""", encoding="utf-8")
-    launcher.chmod(launcher.stat().st_mode | 0o755)
+StartupWMClass=Apuana Monitor
+"""
+    launcher = target_dir / f"{LAUNCHER_NAME}.desktop"
+    targets = [launcher, Path.home() / ".local" / "share" / "applications" / "apuana-monitor.desktop"]
+    for path in targets:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(entry, encoding="utf-8")
+            path.chmod(path.stat().st_mode | 0o755)
+        except OSError as exc:
+            log(f"could not write {path}: {exc}")
+    if shutil.which("gio"):
+        try:
+            # GNOME refuses to launch desktop icons that are not marked trusted.
+            pc.run_cmd(["gio", "set", str(launcher), "metadata::trusted", "true"], timeout=5)
+        except Exception:
+            pass
     return launcher
 
 
@@ -420,6 +460,8 @@ def _ensure_windows_vbs_launcher(target_dir: Path) -> Path:
     launcher = target_dir / f"{LAUNCHER_NAME}.vbs"
     target_dir.mkdir(parents=True, exist_ok=True)
     root = str(ROOT).replace('"', '""')
+    # UTF-16 with BOM: WSH reads BOM-less files as the ANSI code page and
+    # mangles accented paths (C:\Users\João).
     launcher.write_text(f"""Set shell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 root = "{root}"
@@ -431,39 +473,46 @@ End If
 shell.CurrentDirectory = root
 command = Chr(34) & python & Chr(34) & " " & Chr(34) & launcher & Chr(34)
 shell.Run command, 0, False
-""", encoding="utf-8")
+""", encoding="utf-16")
     return launcher
+
+
+def ps_quote(value: Union[Path, str]) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
 
 
 def ensure_windows_launcher(target_dir: Path) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    python_exe = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+    python_exe = venv_python(windowed=True)
     if not python_exe.exists():
         python_exe = Path(shutil.which("pythonw") or shutil.which("python") or "pythonw")
 
-    ico = ROOT / "apuana" / "dashboard" / "static" / "assets" / "apuana-app-icon.ico"
-    icon_line = f"$lnk.IconLocation = '{ico}'" if ico.exists() else ""
-
     lnk = target_dir / f"{LAUNCHER_NAME}.lnk"
-    ps = (
-        f"$ws = New-Object -ComObject WScript.Shell; "
-        f"$lnk = $ws.CreateShortcut('{lnk}'); "
-        f"$lnk.TargetPath = '{python_exe}'; "
-        f"$lnk.Arguments = '\"{DESKTOP_LAUNCHER}\"'; "
-        f"$lnk.WorkingDirectory = '{ROOT}'; "
-        f"{icon_line + '; ' if icon_line else ''}"
-        f"$lnk.Save()"
-    )
+    commands = [
+        "$ws = New-Object -ComObject WScript.Shell",
+        f"$lnk = $ws.CreateShortcut({ps_quote(lnk)})",
+        f"$lnk.TargetPath = {ps_quote(python_exe)}",
+        f"$lnk.Arguments = {ps_quote(chr(34) + str(DESKTOP_LAUNCHER) + chr(34))}",
+        f"$lnk.WorkingDirectory = {ps_quote(ROOT)}",
+        f"$lnk.Description = {ps_quote('Apuana Monitor')}",
+    ]
+    if APP_ICON_ICO.exists():
+        commands.append(f"$lnk.IconLocation = {ps_quote(APP_ICON_ICO)}")
+    commands.append("$lnk.Save()")
     try:
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-            capture_output=True, timeout=15,
+        result = pc.run_cmd(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(commands)],
+            timeout=20,
         )
         if result.returncode == 0 and lnk.exists():
+            stale_vbs = target_dir / f"{LAUNCHER_NAME}.vbs"
+            if stale_vbs.exists():
+                stale_vbs.unlink()
             return lnk
-    except Exception:
-        pass
+        log(f"PowerShell shortcut failed: {(result.stderr or result.stdout or '').strip()}")
+    except Exception as exc:
+        log(f"PowerShell shortcut failed: {exc}")
 
     return _ensure_windows_vbs_launcher(target_dir)
 
@@ -562,7 +611,7 @@ setTimeout(check, 300);
 def start_browser_loading_notice(url: str) -> Optional[Callable[[], None]]:
     try:
         page = write_browser_loading_page(url)
-        open_url(page.resolve().as_uri())
+        pc.open_url(page.resolve().as_uri())
     except Exception:
         return None
 
@@ -725,133 +774,86 @@ root.mainloop()
 
 def ensure_venv() -> Path:
     python = venv_python()
-    if not python.exists():
-        print("[apuana] creating local virtual environment in .venv")
-        venv.EnvBuilder(with_pip=True).create(VENV_DIR)
+    if python_is_usable(python):
+        return python
+
+    log("local virtual environment is missing or invalid; building it")
+    if VENV_DIR.exists():
+        backup = VENV_DIR.with_name(f".venv.invalid-{int(time.time())}")
+        VENV_DIR.rename(backup)
+        log(f"preserved invalid environment at {backup.name}")
+
+    temporary = VENV_DIR.with_name(f".venv.new-{os.getpid()}")
+    try:
+        # Linux: expose the distro's PyGObject/WebKitGTK (python3-gi), which
+        # pip cannot build, so pywebview can open a native window.
+        venv.EnvBuilder(with_pip=True, clear=True, system_site_packages=pc.IS_LINUX).create(temporary)
+        created = pc.venv_python(temporary)
+        if not python_is_usable(created):
+            raise RuntimeError("A nova virtual environment foi criada, mas o Python não executa.")
+        temporary.rename(VENV_DIR)
+    except Exception:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
     return python
+
+
+def read_marker() -> dict:
+    try:
+        data = json.loads(MARKER.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def deps_are_ready(python: Path, expected_hash: str) -> bool:
     if not python.exists():
         return False
+    return read_marker().get("requirements_sha256") == expected_hash
+
+
+def pip_install(python: Path, requirements: Path) -> bool:
     try:
-        marker = json.loads(MARKER.read_text(encoding="utf-8"))
-    except Exception:
+        run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "-r", str(requirements)], env=pc.utf8_env())
+        return True
+    except subprocess.CalledProcessError:
         return False
-    if marker.get("requirements_sha256") != expected_hash:
-        return False
-    return True
 
 
-def ensure_deps(python: Path) -> None:
+def ensure_deps(python: Path, *, retry_desktop: bool = False) -> None:
     expected_hash = requirements_hash()
-    if deps_are_ready(python, expected_hash):
-        print("[apuana] dependencies already installed")
+    marker = read_marker()
+    if deps_are_ready(python, expected_hash) and (marker.get("desktop_ok", True) or not retry_desktop):
+        log("dependencies already installed")
         return
 
-    print("[apuana] installing dashboard dependencies")
-    run([str(python), "-m", "pip", "install", "--upgrade", "pip"])
-    run([str(python), "-m", "pip", "install", "-r", str(REQUIREMENTS)])
+    log("installing dashboard dependencies")
+    try:
+        run([str(python), "-m", "pip", "install", "--upgrade", "pip"], env=pc.utf8_env())
+    except subprocess.CalledProcessError:
+        log("could not upgrade pip; continuing with the bundled version")
+    if not pip_install(python, REQUIREMENTS):
+        raise RuntimeError(f"Falha ao instalar {REQUIREMENTS.name}. Veja a saída do pip acima.")
+
+    # The native window is optional: without pywebview (no wheel for this
+    # Python, no WebView2/GTK) the dashboard opens in the default browser.
+    desktop_ok = DESKTOP_REQUIREMENTS.exists() and pip_install(python, DESKTOP_REQUIREMENTS)
+    if not desktop_ok:
+        log("native window dependencies unavailable; the dashboard will open in the browser")
+
+    version = pc.run_cmd([str(python), "--version"], timeout=10)
     MARKER.write_text(
         json.dumps(
             {
                 "requirements_sha256": expected_hash,
-                "python": subprocess.check_output([str(python), "--version"], text=True).strip(),
+                "desktop_ok": bool(desktop_ok),
+                "python": (version.stdout or version.stderr or "").strip(),
             },
             indent=2,
         )
         + "\n",
         encoding="utf-8",
     )
-
-
-def local_port_is_open(port: str) -> bool:
-    try:
-        value = int(port)
-    except ValueError:
-        return False
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.2)
-        return sock.connect_ex(("127.0.0.1", value)) == 0
-
-
-def wait_for_local_port(port: str, timeout: float = 6.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if local_port_is_open(port):
-            return True
-        time.sleep(0.05)
-    return local_port_is_open(port)
-
-
-def dashboard_responds(port: str) -> bool:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=0.6) as response:
-            body = response.read(4096).decode("utf-8", errors="ignore")
-        return "Apuana Monitor" in body
-    except Exception:
-        return False
-
-
-def dashboard_has_snapshot(port: str) -> bool:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api", timeout=0.8) as response:
-            payload = json.loads(response.read(4096).decode("utf-8", errors="ignore") or "{}")
-        return bool(payload.get("ts"))
-    except Exception:
-        return False
-
-
-def select_port(preferred: str) -> str:
-    if not local_port_is_open(preferred):
-        return preferred
-    if dashboard_responds(preferred) and dashboard_has_snapshot(preferred):
-        return preferred
-
-    for candidate in [8520, *range(8502, 8520), *range(8521, 8600)]:
-        port = str(candidate)
-        if not local_port_is_open(port):
-            print(f"[apuana] port {preferred} is occupied by another service; using {port}")
-            return port
-        if dashboard_responds(port) and dashboard_has_snapshot(port):
-            print(f"[apuana] port {preferred} is occupied; reusing Apuana at {port}")
-            return port
-
-    raise RuntimeError("no available local port for Apuana Monitor")
-
-
-def open_url(url: str) -> None:
-    system = platform.system().lower()
-    commands: list[list[str]] = []
-
-    if system == "darwin":
-        commands = [["open", url]]
-    elif system == "windows":
-        try:
-            os.startfile(url)  # type: ignore[attr-defined]
-            return
-        except Exception:
-            commands = [["cmd", "/c", "start", "", url]]
-    else:
-        commands = [
-            ["xdg-open", url],
-            ["gio", "open", url],
-            ["kde-open", url],
-            ["sensible-browser", url],
-            ["x-www-browser", url],
-        ]
-
-    for command in commands:
-        if command[0] not in {"cmd"} and not shutil.which(command[0]):
-            continue
-        try:
-            subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        except Exception:
-            continue
-
-    webbrowser.open(url)
 
 
 def parse_args() -> argparse.Namespace:
@@ -865,25 +867,32 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def server_env(args: argparse.Namespace) -> dict[str, str]:
-    env = os.environ.copy()
-    env["SLURM_MONITOR_PORT"] = str(args.port)
+def server_env(args: argparse.Namespace, port: int, *, detached: bool) -> dict:
+    env = pc.utf8_env()
+    env["SLURM_MONITOR_PORT"] = str(port)
     if args.host:
         env["SLURM_MONITOR_SSH_HOST"] = args.host
     if args.transfer_host:
         env["SLURM_MONITOR_TRANSFER_HOST"] = args.transfer_host
+    if detached:
+        env.setdefault(pc.IDLE_EXIT_ENV, str(pc.DEFAULT_IDLE_EXIT_SECONDS))
     return env
 
 
-def start_server_process(python: Path, args: argparse.Namespace, detached: bool = False) -> subprocess.Popen:
-    kwargs = {"cwd": str(DASHBOARD_DIR), "env": server_env(args)}
+def start_server_process(python: Path, args: argparse.Namespace, port: int, detached: bool = False) -> subprocess.Popen:
+    command = [str(python), "-m", "server"]
+    env = server_env(args, port, detached=detached)
     if detached:
-        kwargs.update({"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL})
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        else:
-            kwargs["start_new_session"] = True
-    return subprocess.Popen([str(python), "-m", "server"], **kwargs)
+        return pc.spawn_detached(command, cwd=str(DASHBOARD_DIR), env=env)
+    return subprocess.Popen(command, cwd=str(DASHBOARD_DIR), env=env)
+
+
+def resolve_port(args: argparse.Namespace) -> tuple[int, bool]:
+    try:
+        preferred = int(args.port)
+    except (TypeError, ValueError):
+        preferred = 8501
+    return pc.resolve_server_port(preferred, pc.code_fingerprint(SERVER_DIR), log)
 
 
 def desktop_python() -> Path:
@@ -895,16 +904,10 @@ def desktop_python() -> Path:
     return python
 
 
-def run_desktop_launch(args: argparse.Namespace, url: str) -> int:
-    if local_port_is_open(str(args.port)):
-        print(f"[apuana] dashboard already running at {url}")
-        if not args.no_browser:
-            open_url(url)
-        return 0
-
+def run_desktop_launch(args: argparse.Namespace) -> int:
     python = venv_python()
     deps_ready = python.exists() and deps_are_ready(python, requirements_hash())
-    close_loading_notice = start_loading_notice(not args.no_browser and not deps_ready, url)
+    close_loading_notice = start_loading_notice(not args.no_browser and not deps_ready, "http://127.0.0.1/")
 
     def finish_loading_notice() -> None:
         if close_loading_notice:
@@ -913,20 +916,17 @@ def run_desktop_launch(args: argparse.Namespace, url: str) -> int:
     try:
         if not deps_ready:
             python = desktop_python()
-        print(f"[apuana] starting dashboard at {url}")
-        process = start_server_process(python, args, detached=True)
-        if wait_for_local_port(str(args.port), timeout=0.35):
+        port, reuse = resolve_port(args)
+        url = f"http://127.0.0.1:{port}/"
+        if reuse:
+            log(f"dashboard already running at {url}")
             if not args.no_browser:
-                open_url(url)
-            finish_loading_notice()
+                pc.open_url(url)
             return 0
-
-        if not close_loading_notice:
-            close_loading_notice = start_loading_notice(not args.no_browser, url)
-
-        if not args.no_browser and wait_for_local_port(str(args.port)):
-            open_url(url)
-            finish_loading_notice()
+        log(f"starting dashboard at {url}")
+        process = start_server_process(python, args, port, detached=True)
+        if not args.no_browser and pc.wait_for_local_port(port, 20.0):
+            pc.open_url(url)
         return 0 if process.poll() is None else process.returncode or 0
     finally:
         finish_loading_notice()
@@ -934,38 +934,46 @@ def run_desktop_launch(args: argparse.Namespace, url: str) -> int:
 
 def main() -> int:
     args = parse_args()
-    args.port = select_port(str(args.port))
-    url = f"http://127.0.0.1:{args.port}/"
     if args.prepare_only:
+        python = ensure_venv()
+        ensure_deps(python, retry_desktop=True)
         launcher = ensure_desktop_launcher()
         if launcher:
-            print(f"[apuana] desktop launcher ready: {launcher}")
-        python = ensure_venv()
-        ensure_deps(python)
+            log(f"desktop launcher ready: {launcher}")
         return 0
 
     if args.desktop_launch:
-        return run_desktop_launch(args, url)
+        return run_desktop_launch(args)
 
+    # The venv must exist before the desktop launcher, which points at it.
+    python = ensure_venv()
+    ensure_deps(python, retry_desktop=True)
     launcher = ensure_desktop_launcher()
     if launcher:
-        print(f"[apuana] desktop launcher ready: {launcher}")
+        log(f"desktop launcher ready: {launcher}")
 
-    if local_port_is_open(str(args.port)):
-        print(f"[apuana] dashboard already running at {url}")
+    port, reuse = resolve_port(args)
+    url = f"http://127.0.0.1:{port}/"
+    if reuse:
+        log(f"dashboard already running at {url}")
         if not args.no_browser:
-            open_url(url)
+            pc.open_url(url)
         return 0
 
-    python = ensure_venv()
-    ensure_deps(python)
+    log(f"starting dashboard at {url}")
+    process = start_server_process(python, args, port)
+    if not args.no_browser and pc.wait_for_local_port(port, 20.0):
+        pc.open_url(url)
 
-    print(f"[apuana] starting dashboard at {url}")
-    process = start_server_process(python, args)
-    if not args.no_browser and wait_for_local_port(str(args.port)):
-        open_url(url)
-
-    return process.wait()
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        return 130
 
 
 if __name__ == "__main__":

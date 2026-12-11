@@ -1,6 +1,10 @@
 import io
+import stat
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from apuana.dashboard.server import transfers
 
@@ -52,6 +56,49 @@ class TransferAuthTests(unittest.TestCase):
         local_path, remote_path = rsync_upload.call_args.args[:2]
         self.assertTrue(local_path.endswith("/"))
         self.assertEqual("/home/CIN/gwam/uploads/", remote_path)
+
+
+
+class TransferPortabilityTests(unittest.TestCase):
+    def test_windows_never_uses_rsync(self):
+        with patch.object(transfers.platform_compat, "IS_WINDOWS", True), \
+             patch.object(transfers.shutil, "which", return_value="C:/cwrsync/rsync.exe"):
+            self.assertEqual("", transfers._rsync_binary())
+
+    def test_download_tree_uses_names_valid_on_windows(self):
+        sftp = MagicMock()
+        sftp.listdir_attr.return_value = [
+            SimpleNamespace(filename="run:01?.log", st_mode=stat.S_IFREG | 0o644),
+            SimpleNamespace(filename="CON", st_mode=stat.S_IFREG | 0o644),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(transfers.platform_compat, "IS_WINDOWS", True):
+            transfers._download_remote_tree(sftp, "/home/u/out", Path(tmp) / "out")
+        targets = [Path(call.args[1]).name for call in sftp.get.call_args_list]
+        self.assertEqual(["run_01_.log", "_CON"], targets)
+
+    def test_openssh_only_session_uses_ssh_sftp_subsystem(self):
+        session = {
+            "token": "tok",
+            "login": "user",
+            "host": "cluster",
+            "home": "/home/user",
+            "password": "",
+            "client": None,
+            "auth_mode": "openssh",
+            "ssh_target": "apuana",
+        }
+        channel = MagicMock()
+        fake_paramiko = SimpleNamespace(SFTPClient=MagicMock(return_value="sftp"))
+        with patch.object(transfers, "_session_client", return_value=session), \
+             patch.object(transfers, "_ensure_session_ssh_client") as paramiko_client, \
+             patch.object(transfers, "_OpenSshSftpChannel", return_value=channel) as factory, \
+             patch.dict("sys.modules", {"paramiko": fake_paramiko}):
+            sftp, _, closer = transfers._open_sftp()
+        self.assertEqual("sftp", sftp)
+        self.assertIs(channel, closer)
+        factory.assert_called_once_with("apuana")
+        paramiko_client.assert_not_called()
 
 
 if __name__ == "__main__":

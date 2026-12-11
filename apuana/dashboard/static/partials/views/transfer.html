@@ -22,7 +22,12 @@
           </div>
           <div class="field remote-explorer-path-field">
             <label>Folder</label>
-            <input id="remote-visual-path" type="text" placeholder="Apuana home path">
+            <div class="remote-path-control">
+              <input id="remote-visual-path" type="text" placeholder="Apuana home path">
+              <button class="remote-favorite-current" id="remote-favorite-current" type="button" aria-label="Favorite current folder" title="Favorite current folder" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg>
+              </button>
+            </div>
           </div>
           <div class="remote-period-controls">
             <div class="field remote-explorer-period-field">
@@ -38,6 +43,10 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg>
             </button>
           </div>
+        </div>
+        <div class="remote-favorites" id="remote-favorites" hidden>
+          <span class="remote-favorites-label">Favorites</span>
+          <div class="remote-favorites-list" id="remote-favorites-list"></div>
         </div>
         <div class="remote-status-row">
           <button class="mini-btn primary btn-with-icon" id="remote-import-open" type="button">

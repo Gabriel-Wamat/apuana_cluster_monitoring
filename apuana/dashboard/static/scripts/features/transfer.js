@@ -325,15 +325,31 @@ function renderDownloadSelection() {
   if (text) text.textContent = folder || 'No folder selected.';
 }
 
+async function pickLocalFolder() {
+  // Native window: the dialog belongs to the app window (window.pywebview.api).
+  // Browser fallback: the local server opens the OS dialog.
+  const desktopApi = window.pywebview?.api;
+  if (desktopApi && typeof desktopApi.choose_folder === 'function') {
+    try {
+      const data = await desktopApi.choose_folder();
+      if (data && typeof data === 'object') return data;
+    } catch (_) {
+      // fall through to the server-side picker
+    }
+  }
+  const response = await apiFetch('/api/local/folder-picker', {method: 'POST'});
+  const data = await response.json();
+  return response.ok ? data : Object.assign({ok: false}, data);
+}
+
 async function chooseDownloadFolder(options = {}) {
   const shouldRunAfterSelect = !!options.runAfterSelect;
   const box = $('download-command');
   if (box) box.textContent = 'Opening local folder picker...';
   transferSetFeedback?.('running', {mode:'download', title:'Opening folder picker', message:'Choose the local destination for this download.'});
   try {
-    const response = await apiFetch('/api/local/folder-picker', {method: 'POST'});
-    const data = await response.json();
-    if (!response.ok || !data.ok) {
+    const data = await pickLocalFolder();
+    if (!data.ok) {
       if (box) box.textContent = data?.canceled ? buildDownloadCommand() : data?.error || 'Could not choose local folder.';
       transferSetFeedback?.('idle', {
         mode: 'download',
@@ -408,9 +424,8 @@ async function chooseUploadFolder() {
     message: 'Choose the local folder to import to Apuana.',
   });
   try {
-    const response = await apiFetch('/api/local/folder-picker', {method: 'POST'});
-    const data = await response.json();
-    if (!response.ok || !data.ok) {
+    const data = await pickLocalFolder();
+    if (!data.ok) {
       transferSetFeedback?.('idle', {
         mode: 'upload',
         title: data?.canceled ? 'Folder selection canceled' : 'Could not choose folder',

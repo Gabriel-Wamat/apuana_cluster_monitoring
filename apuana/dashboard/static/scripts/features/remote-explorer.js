@@ -27,6 +27,9 @@ function actionIcon(name) {
   if (name === 'preview') {
     return '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
   }
+  if (name === 'favorite') {
+    return '<svg viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z"/></svg>';
+  }
   return '<svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v5"/><path d="M14 11v5"/></svg>';
 }
 
@@ -163,6 +166,163 @@ function sameRemotePath(a, b) {
   return String(a || '').replace(/\/+$/, '') === String(b || '').replace(/\/+$/, '');
 }
 
+const REMOTE_FAVORITES_LIMIT = 40;
+
+function remoteFavoriteStorageKey() {
+  const authLogin = typeof sshAuth !== 'undefined' ? sshAuth.login : '';
+  const user = String(transferState.user || authLogin || 'anonymous').trim().toLowerCase();
+  const host = String(transferState.host || 'apuana').trim().toLowerCase();
+  return `apuana.remoteFavorites.v1:${encodeURIComponent(user)}@${encodeURIComponent(host)}`;
+}
+
+function normalizeRemoteFavoritePath(path) {
+  const normalized = String(path || '').trim().replace(/\/+$/, '');
+  return normalized === '' && String(path || '').trim().startsWith('/') ? '/' : normalized;
+}
+
+function loadRemoteFavorites() {
+  const scope = remoteFavoriteStorageKey();
+  if (remoteExplorerState.favoriteScope === scope) return remoteExplorerState.favorites || [];
+  let favorites = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem(scope) || '[]');
+    if (Array.isArray(saved)) {
+      favorites = saved
+        .map(normalizeRemoteFavoritePath)
+        .filter(Boolean)
+        .filter((path, index, all) => all.findIndex(item => sameRemotePath(item, path)) === index)
+        .slice(0, REMOTE_FAVORITES_LIMIT);
+    }
+  } catch (_) {
+    favorites = [];
+  }
+  remoteExplorerState = {...remoteExplorerState, favorites, favoriteScope: scope};
+  return favorites;
+}
+
+function persistRemoteFavorites() {
+  const scope = remoteFavoriteStorageKey();
+  const favorites = (remoteExplorerState.favorites || []).slice(0, REMOTE_FAVORITES_LIMIT);
+  remoteExplorerState.favoriteScope = scope;
+  try {
+    localStorage.setItem(scope, JSON.stringify(favorites));
+  } catch (_) {
+    // Favorites remain available for this session when storage is unavailable.
+  }
+}
+
+function isRemoteFavorite(path) {
+  const normalized = normalizeRemoteFavoritePath(path);
+  return !!normalized && loadRemoteFavorites().some(item => sameRemotePath(item, normalized));
+}
+
+function remoteFavoriteLabel(path) {
+  const normalized = normalizeRemoteFavoritePath(path);
+  const home = normalizeRemoteFavoritePath(remoteExplorerState.home || transferState.home);
+  if (home && sameRemotePath(normalized, home)) return 'Home';
+  return normalized.split('/').filter(Boolean).pop() || normalized;
+}
+
+function renderRemoteFavorites() {
+  const favorites = loadRemoteFavorites();
+  const wrap = $('remote-favorites');
+  const list = $('remote-favorites-list');
+  const currentButton = $('remote-favorite-current');
+  const currentPath = normalizeRemoteFavoritePath(remoteExplorerState.path || $('remote-visual-path')?.value || '');
+  const currentIsFavorite = isRemoteFavorite(currentPath);
+
+  if (currentButton) {
+    currentButton.disabled = !currentPath;
+    currentButton.classList.toggle('active', currentIsFavorite);
+    currentButton.setAttribute('aria-pressed', currentIsFavorite ? 'true' : 'false');
+    const label = currentIsFavorite ? 'Remove current folder from favorites' : 'Favorite current folder';
+    currentButton.setAttribute('aria-label', label);
+    currentButton.title = label;
+  }
+  if (!wrap || !list) return;
+  wrap.hidden = favorites.length === 0;
+  list.innerHTML = favorites.map(path => `
+    <span class="remote-favorite-chip">
+      <button type="button" class="remote-favorite-open" data-favorite-open="${esc(path)}" title="${esc(path)}">
+        ${actionIcon('favorite')}<span>${esc(remoteFavoriteLabel(path))}</span>
+      </button>
+      <button type="button" class="remote-favorite-remove" data-favorite-remove="${esc(path)}" aria-label="Remove ${esc(remoteFavoriteLabel(path))} from favorites" title="Remove favorite">×</button>
+    </span>
+  `).join('');
+  list.querySelectorAll('[data-favorite-open]').forEach(button => {
+    button.addEventListener('click', () => {
+      loadRemoteExplorer(button.getAttribute('data-favorite-open') || '', undefined, {pushHistory: true});
+    });
+  });
+  list.querySelectorAll('[data-favorite-remove]').forEach(button => {
+    button.addEventListener('click', () => toggleRemoteFavorite(button.getAttribute('data-favorite-remove') || ''));
+  });
+}
+
+function refreshRemoteExplorerView() {
+  if (!remoteExplorerState.loaded) {
+    renderRemoteFavorites();
+    return;
+  }
+  renderRemoteExplorer({
+    ok: true,
+    error: '',
+    path: remoteExplorerState.path,
+    home: remoteExplorerState.home || transferState.home,
+    period: remoteExplorerState.period,
+    items: remoteExplorerState.items || [],
+  });
+}
+
+function toggleRemoteFavorite(path) {
+  const normalized = normalizeRemoteFavoritePath(path);
+  if (!normalized) return;
+  const favorites = loadRemoteFavorites();
+  const exists = favorites.some(item => sameRemotePath(item, normalized));
+  remoteExplorerState.favorites = exists
+    ? favorites.filter(item => !sameRemotePath(item, normalized))
+    : [normalized, ...favorites].slice(0, REMOTE_FAVORITES_LIMIT);
+  persistRemoteFavorites();
+  refreshRemoteExplorerView();
+}
+
+function removeRemoteFavoriteTree(path) {
+  const root = normalizeRemoteFavoritePath(path);
+  if (!root) return;
+  const favorites = loadRemoteFavorites();
+  const next = favorites.filter(item => !sameRemotePath(item, root) && !isRemoteDescendantPath(item, root));
+  if (next.length === favorites.length) return;
+  remoteExplorerState.favorites = next;
+  persistRemoteFavorites();
+  renderRemoteFavorites();
+}
+
+function moveRemoteFavoriteTree(sourcePath, destinationDirectory) {
+  const source = normalizeRemoteFavoritePath(sourcePath);
+  const destination = normalizeRemoteFavoritePath(destinationDirectory);
+  if (!source || !destination) return;
+  const basename = source.split('/').filter(Boolean).pop();
+  if (!basename) return;
+  const movedRoot = `${destination}/${basename}`.replace(/\/+/g, '/');
+  const favorites = loadRemoteFavorites();
+  let changed = false;
+  const next = favorites.map(item => {
+    if (sameRemotePath(item, source)) {
+      changed = true;
+      return movedRoot;
+    }
+    if (isRemoteDescendantPath(item, source)) {
+      changed = true;
+      return `${movedRoot}${item.slice(source.length)}`;
+    }
+    return item;
+  });
+  if (!changed) return;
+  remoteExplorerState.favorites = next;
+  persistRemoteFavorites();
+  renderRemoteFavorites();
+}
+
 function normalizeRemoteDropPath(path) {
   return String(path || '').replace(/\/+$/, '');
 }
@@ -251,6 +411,7 @@ function renderRemoteExplorer(data) {
   };
   remoteExplorerCache.set(remoteExplorerKey(remoteExplorerState.path, remoteExplorerState.period), data);
   updateRemoteBackState();
+  renderRemoteFavorites();
   transferState.current = remoteExplorerState.path || transferState.current;
   if ($('remote-visual-path')) $('remote-visual-path').value = remoteExplorerState.path || '';
   if (status) {
@@ -427,6 +588,7 @@ function bindRemoteExplorerInteractions(grid) {
       if (action === 'import') openImportModal(path);
       if (action === 'preview') openRemoteImagePreview(path, findRemoteExplorerItem(path) || {name});
       if (action === 'edit') openRemoteEdit(path);
+      if (action === 'favorite') toggleRemoteFavorite(path);
       if (action === 'delete') openRemoteDelete(path, name);
     };
     btn.addEventListener('click', run);
@@ -520,6 +682,7 @@ async function moveRemoteItem(sourcePath, destinationPath) {
     if (!data.noop && sameRemotePath(parentRemotePath(source), currentPath)) {
       removeRemoteItemOptimistically(source);
     }
+    if (!data.noop) moveRemoteFavoriteTree(source, destination);
     setRemoteExplorerStatus('ok', data.noop ? 'Item is already in this folder.' : 'Remote item moved.');
     loadRemoteExplorer(currentPath, currentPeriod, {force: true});
   } catch (err) {
@@ -590,6 +753,7 @@ function remoteTileActionsTemplate(item) {
   return `
     <button class="remote-tile-action remote-tile-menu-trigger" type="button" data-remote-menu data-path="${esc(item.path)}" aria-label="Open actions for ${esc(item.name || item.path)}" title="Actions">${actionIcon('menu')}</button>
     <span class="remote-tile-menu" role="menu" aria-label="Actions for ${esc(item.name || item.path)}">
+      ${isDir ? `<button type="button" role="menuitem" data-remote-action="favorite" data-path="${esc(item.path)}" data-kind="${esc(kind)}" data-name="${esc(item.name)}">${actionIcon('favorite')}<span>${isRemoteFavorite(item.path) ? 'Unfavorite' : 'Favorite'}</span></button>` : ''}
       <button type="button" role="menuitem" data-remote-action="download" data-path="${esc(item.path)}" data-kind="${esc(kind)}" data-name="${esc(item.name)}">${actionIcon('download')}<span>Download</span></button>
       ${isDir ? `<button type="button" role="menuitem" data-remote-action="import" data-path="${esc(item.path)}" data-kind="${esc(kind)}" data-name="${esc(item.name)}">${actionIcon('import')}<span>Importar</span></button>` : ''}
       ${isImage ? `<button type="button" role="menuitem" data-remote-action="preview" data-path="${esc(item.path)}" data-kind="${esc(kind)}" data-name="${esc(item.name)}">${actionIcon('preview')}<span>Preview</span></button>` : ''}
@@ -721,6 +885,7 @@ async function confirmRemoteDelete() {
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error(data.error || 'Delete failed.');
     remoteExplorerCache.clear();
+    removeRemoteFavoriteTree(path);
     setRemoteExplorerStatus('ok', 'Remote item deleted.');
     loadRemoteExplorer(currentPath, currentPeriod, {force: true});
   } catch (err) {

@@ -44,11 +44,48 @@ O projeto reúne essas operações em uma interface local simples, permitindo ac
 - faz upload e download por sessão SSH autenticada
 - cria um app/atalho **Apuana Monitor** na Área de Trabalho na primeira execução
 
+## Integração opcional com o Codex
+
+O servidor MCP `apuana` funciona com o painel fechado. O Codex inicia o processo
+local por stdio e o servidor autentica no primeiro uso, com o SSH ou login salvo
+do Monitor. Cada processo mantém sua própria sessão. A VPN ou rede do CIn precisa
+estar disponível durante as consultas.
+
+Para instalar em outro Mac, prepare o app com Python 3.10+ e execute na raiz do projeto:
+
+```sh
+.venv/bin/python -m pip install -r requirements-mcp.txt
+codex mcp add apuana -- "$PWD/.venv/bin/python" -E -s "$PWD/apuana_mcp.py"
+codex mcp get apuana
+```
+
+No Windows (PowerShell), o equivalente é:
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-mcp.txt
+codex mcp add apuana -- "$PWD\.venv\Scripts\python.exe" -E -s "$PWD\apuana_mcp.py"
+codex mcp get apuana
+```
+
+Em um novo chat de qualquer projeto, peça “Consulte meus jobs no Apuana”.
+O MCP consulta partições, fila, detalhes, GPUs, histórico, arquivos e logs.
+Se o serviço de contabilidade estiver indisponível, `job_history` sinaliza
+`partial: true` e mostra apenas registros retidos pelo controlador.
+
+Também é possível submeter scripts remotos, cancelar jobs e transferir arquivos
+ou pastas. Transferências podem substituir arquivos no destino. Use caminhos
+locais absolutos e caminhos remotos dentro da home. Para transferências longas,
+ajuste `tool_timeout_sec = 3700` em `[mcp_servers.apuana]` no arquivo
+`~/.codex/config.toml`. Se recriar o ambiente virtual, reinstale as dependências
+opcionais. Para remover o registro, execute `codex mcp remove apuana`.
+
 ## Requisitos
 
-- Python 3.9+
+- Python 3.9+ (no Windows, prefira 3.10–3.13: o `run.bat` escolhe automaticamente uma dessas versões pelo launcher `py`)
 - conta SSH ativa no Apuana
 - VPN/rede com acesso aos hosts do CIn (obrigatório)
+
+Nenhum arquivo de configuração é necessário para o Apuana: os hosts `slurm-client2.cin.ufpe.br` (SSH) e `slurm-client1.cin.ufpe.br` (transferências) já são o padrão. Veja [Outro cluster](#outro-cluster) para apontar o Monitor para outro lugar.
 
 O repositório inclui `.tool-versions` para `asdf`/`mise`, com Python 3.12.12 e fallback para o Python do sistema. Quem não usa gerenciador de versões precisa apenas manter Python 3.9+ instalado.
 
@@ -91,19 +128,31 @@ python run.py --prepare-only
 
 ### 2. Linux
 
-Use esta opção para iniciar o servidor local e criar um atalho de Área de Trabalho compatível com ambientes Linux que suportam arquivos `.desktop`.
+Use esta opção para iniciar o servidor local e criar um atalho de Área de Trabalho compatível com ambientes Linux que suportam arquivos `.desktop` (o atalho também aparece no menu de aplicativos).
 
 ```bash
 ./run.sh
 ```
 
+A janela nativa no Linux usa o WebKitGTK do sistema. Sem ele, o Monitor abre no navegador padrão, com as mesmas funções. Para a janela nativa no Debian/Ubuntu, instale antes da primeira execução:
+
+```bash
+sudo apt install python3-gi gir1.2-webkit2-4.1 zenity
+```
+
+O `zenity` (ou `kdialog`, no KDE) é usado para escolher pastas locais nas transferências.
+
 ### 3. Windows
 
-No Windows, use o script `.bat`:
+No Windows, dê dois cliques em `run.bat` ou rode no terminal:
 
 ```bat
-./run.bat
+run.bat
 ```
+
+No PowerShell, use `.\run.bat`. O atalho **Apuana Monitor** é criado na Área de Trabalho real do usuário, inclusive quando ela está no OneDrive. A janela nativa usa o Microsoft Edge WebView2, que já vem no Windows 10/11 atualizado; sem ele, o Monitor abre no navegador padrão.
+
+As transferências no Windows usam SFTP pela própria sessão SSH, sem depender de `rsync`.
 
 Em qualquer uma das opções, a primeira execução instala dependências apenas quando necessário e abre a interface local em:
 
@@ -119,7 +168,9 @@ Quando a janela nativa estiver disponível, o Apuana Monitor abre como app local
   <img src="apuana/dashboard/static/assets/apuana-app-icon.png" alt="Ícone do app Apuana Monitor" width="96">
 </p>
 
-Depois da primeira execução, você pode abrir o **Apuana Monitor** pela Área de Trabalho quando o app/atalho tiver sido criado, ou rodar novamente `./run.sh` no macOS/Linux e `run.bat` no Windows. Se o app já estiver rodando, o launcher reaproveita a sessão local.
+Depois da primeira execução, você pode abrir o **Apuana Monitor** pela Área de Trabalho quando o app/atalho tiver sido criado, ou rodar novamente `./run.sh` no macOS/Linux e `run.bat` no Windows. Se o app já estiver rodando, o launcher reaproveita a sessão local. Se o código mudou (por exemplo, depois de um `git pull`), o launcher encerra o servidor antigo e sobe o novo na mesma porta.
+
+O servidor iniciado pelo atalho encerra sozinho cerca de 15 minutos depois que todas as janelas e abas do Monitor forem fechadas (nunca durante um upload em andamento).
 
 Logs de inicialização ficam no diretório padrão do sistema:
 
@@ -156,13 +207,32 @@ SLURM_MONITOR_SSH_HOST=slurm-client1.cin.ufpe.br ./run.sh
 SLURM_MONITOR_TRANSFER_HOST=slurm-client1.cin.ufpe.br ./run.sh
 ```
 
+As opções `--host` e `--transfer-host` valem só para aquela execução; o atalho da Área de Trabalho não as repassa. Para uma configuração permanente, use o arquivo abaixo.
+
+### Outro cluster
+
+Crie um `apuana.config.json` (veja `apuana.config.example.json`). O Monitor procura o arquivo nesta ordem:
+
+1. caminho em `APUANA_MONITOR_CONFIG`;
+2. raiz do projeto;
+3. pasta de dados do usuário: `~/Library/Application Support/Apuana Monitor/` (macOS), `%LOCALAPPDATA%\Apuana Monitor\` (Windows) ou `~/.local/share/apuana-monitor/` (Linux).
+
+Campos vazios ou ausentes mantêm os padrões do Apuana.
+
+## Solução de problemas
+
+- **"VPN do CIn desconectada" com a VPN ligada**: o aviso aparece só quando a conexão TCP com o host SSH falha (timeout, DNS, conexão recusada). Confira o host em uso no log do servidor e se há um `apuana.config.json` antigo apontando para outro lugar. Erros de senha aparecem como "Falha no login SSH".
+- **Tela parada em "Carregando dados do cluster" depois de suspender o computador ou reconectar a VPN**: a sessão SSH agora tem keepalive e é refeita sozinha; se persistir, feche e abra o Monitor.
+- **Logs**: macOS `~/Library/Logs/Apuana Monitor/`, Windows `%LOCALAPPDATA%\Apuana Monitor\logs\`, Linux `~/.cache/apuana-monitor/`.
+
 ## Estrutura
 
 ```text
 run.py
 run.sh
 run.bat
-requirements.txt
+requirements.txt          # dependências obrigatórias (paramiko, keyring)
+requirements-desktop.txt  # janela nativa opcional (pywebview)
 apuana/dashboard/
   run.sh
   server/
@@ -186,8 +256,10 @@ npm ci
 npm run build:code-vendor
 npm test
 npm run check:js
-python -m unittest discover -s tests -v
+python -m unittest discover -s tests -t . -v
 ```
+
+O CI (`.github/workflows/ci.yml`) roda esses testes em Linux, macOS e Windows.
 
 O build gera localmente os bundles versionados do Monaco Editor e do xterm.js.
 O aplicativo em execução não depende de CDN nem exige Node.js instalado.

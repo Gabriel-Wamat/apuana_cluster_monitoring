@@ -5,7 +5,7 @@ import time
 from pathlib import PurePosixPath
 from typing import Optional
 
-from .runtime import _connect_ssh, _run, _run_bytes, _session, _session_client, _session_lock, _session_public
+from .runtime import _run, _run_bytes, _session_client, _session_public, _session_ssh_client
 
 EDIT_MAX_BYTES = 1024 * 1024
 IMAGE_PREVIEW_MAX_BYTES = 25 * 1024 * 1024
@@ -50,13 +50,7 @@ def _ensure_client():
     session = _session_client()
     if not session.get("token"):
         raise RuntimeError("SSH login required.")
-    client = session.get("client")
-    transport = client.get_transport() if client else None
-    if client is None or transport is None or not transport.is_active():
-        client = _connect_ssh(session["host"], session["login"], session["password"])
-        with _session_lock:
-            _session["client"] = client
-    return client, session
+    return _session_ssh_client(session), session
 
 
 def _remote_home(session: Optional[dict] = None) -> str:

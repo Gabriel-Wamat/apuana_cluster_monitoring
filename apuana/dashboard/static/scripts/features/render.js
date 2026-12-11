@@ -535,7 +535,14 @@ function renderView(name, d) {
     maybeAutoInspectJob();
     populateGpuJobs(d);
     const gpuJobId = selectedGpuJobId();
-    if (gpuState.response && gpuState.jobId === gpuJobId) renderGpuResult(gpuState.response);
+    if (gpuState.response && gpuState.jobId === gpuJobId) {
+      const retryMs = Number(gpuState.response.retry_after || 15) * 1000;
+      if (!gpuState.response.ok && Date.now() - (gpuState.receivedAt || 0) >= retryMs && gpuState.loadingId !== gpuJobId) {
+        fetchJobGpu(gpuJobId);
+      } else {
+        renderGpuResult(gpuState.response);
+      }
+    }
     else if (gpuJobId && gpuState.loadingId !== gpuJobId) fetchJobGpu(gpuJobId);
     else ensureGpuReady();
   }
@@ -733,9 +740,14 @@ function fetchJobGpu(forcedId) {
   $('gpu-cards').innerHTML = '';
   $('gpu-output').textContent = 'Running srun...';
   $('gpu-output').hidden = true;
+  const requestedId = id;
   apiFetch('/api/job-gpu?id=' + encodeURIComponent(id))
     .then(r => r.json())
-    .then(renderGpuResult)
+    .then(data => {
+      if (selectedGpuJobId() !== requestedId) return;
+      data.received_at_ms = Date.now();
+      renderGpuResult(data);
+    })
     .catch(() => {
       gpuState.loadingId = '';
       $('gpu-status').innerHTML = '<div class="alert a-danger">Could not reach /api/job-gpu.</div>';

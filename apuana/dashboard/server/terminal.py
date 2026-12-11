@@ -6,7 +6,8 @@ import threading
 import time
 import uuid
 
-from .runtime import _connect_ssh, _session, _session_client, _session_lock
+from . import platform_compat
+from .runtime import _session_client, _session_ssh_client
 
 _terminal_lock = threading.RLock()
 _terminals: dict[str, "_TerminalSession"] = {}
@@ -162,6 +163,76 @@ class _OpenSshPtyTerminal:
             pass
 
 
+class _OpenSshPipeTerminal:
+    """OpenSSH terminal for Windows, which has no POSIX pty module.
+
+    ``ssh -tt`` still allocates a real pty on the cluster; locally the stream is
+    carried over pipes. The remote size is set once with ``stty`` because a
+    pipe cannot forward window-size changes.
+    """
+
+    def __init__(self, target: str, cols: int, rows: int) -> None:
+        remote = f"stty cols {int(cols)} rows {int(rows)} 2>/dev/null; exec $SHELL -l"
+        self.proc = subprocess.Popen(
+            [
+                "ssh", "-tt", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=30", target, remote,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            **platform_compat.no_window_kwargs(),
+        )
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._buffer = bytearray()
+        self._buffer_lock = threading.Lock()
+        self._eof = False
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        try:
+            while True:
+                chunk = self.proc.stdout.read(4096)
+                if not chunk:
+                    break
+                with self._buffer_lock:
+                    self._buffer.extend(chunk)
+        except Exception:
+            pass
+        finally:
+            self._eof = True
+
+    def is_alive(self) -> bool:
+        with self._buffer_lock:
+            pending = bool(self._buffer)
+        return pending or not self._eof
+
+    def read(self, limit: int = _MAX_READ_BYTES) -> str:
+        with self._buffer_lock:
+            if not self._buffer:
+                return ""
+            chunk = bytes(self._buffer[:limit])
+            del self._buffer[:limit]
+        return self._decoder.decode(chunk, final=False)
+
+    def send(self, data: str) -> None:
+        self.proc.stdin.write(data.encode("utf-8", errors="ignore"))
+        self.proc.stdin.flush()
+
+    def resize(self, cols: int, rows: int) -> None:
+        _ = cols, rows
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        for stream in (self.proc.stdin, self.proc.stdout):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
 class _TerminalSession:
     def __init__(self, session_id: str, auth_token: str, login: str, host: str, backend, backend_name: str) -> None:
         self.id = session_id
@@ -289,11 +360,7 @@ def _ensure_active_client(session: dict):
     if not session.get("password") and session.get("auth_mode") != "paramiko-agent":
         raise RuntimeError("SSH login required.")
 
-    client = _connect_ssh(session["host"], session["login"], session.get("password") or "")
-    with _session_lock:
-        if _session.get("token") == session.get("token"):
-            _session["client"] = client
-    return client
+    return _session_ssh_client(session)
 
 
 def _terminal_auth_key(session: dict) -> tuple[str, str, str]:
@@ -342,6 +409,8 @@ def _safe_cwd(home: str, raw_cwd: str) -> str:
 def _open_terminal_backend(session: dict, cols: int, rows: int):
     if session.get("auth_mode") == "openssh" and not session.get("client"):
         target = session.get("ssh_target") or f"{session.get('login')}@{session.get('host')}"
+        if platform_compat.IS_WINDOWS:
+            return _OpenSshPipeTerminal(target, cols, rows), "openssh-pipe"
         return _OpenSshPtyTerminal(target, cols, rows), "openssh-pty"
 
     # Password and agent-based Paramiko logins reuse their authenticated

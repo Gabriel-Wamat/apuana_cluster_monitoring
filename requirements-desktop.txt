@@ -1,0 +1,3 @@
+# Optional native app window. If it cannot be installed (no wheel for this
+# Python, missing WebView2/GTK), the dashboard opens in the default browser.
+pywebview>=5,<6

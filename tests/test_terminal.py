@@ -112,12 +112,30 @@ class TerminalBufferTests(unittest.TestCase):
             "host": "cluster",
         }
         sentinel = object()
-        with patch("apuana.dashboard.server.terminal._OpenSshPtyTerminal", return_value=sentinel) as factory:
+        with patch.object(terminal.platform_compat, "IS_WINDOWS", False), \
+             patch("apuana.dashboard.server.terminal._OpenSshPtyTerminal", return_value=sentinel) as factory:
             backend, name = terminal._open_terminal_backend(session, 120, 28)
 
         self.assertIs(backend, sentinel)
         self.assertEqual("openssh-pty", name)
         factory.assert_called_once_with("apuana-alias", 120, 28)
+
+    def test_openssh_session_on_windows_uses_pipe_backend(self):
+        session = {
+            "auth_mode": "openssh",
+            "client": None,
+            "ssh_target": "apuana-alias",
+            "login": "user",
+            "host": "cluster",
+        }
+        sentinel = object()
+        with patch.object(terminal.platform_compat, "IS_WINDOWS", True), \
+             patch("apuana.dashboard.server.terminal._OpenSshPipeTerminal", return_value=sentinel) as factory:
+            backend, name = terminal._open_terminal_backend(session, 100, 30)
+
+        self.assertIs(backend, sentinel)
+        self.assertEqual("openssh-pipe", name)
+        factory.assert_called_once_with("apuana-alias", 100, 30)
 
     def test_start_creates_independent_terminal_sessions(self):
         fake_session = {

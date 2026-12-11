@@ -1,9 +1,7 @@
-import os
 import re
 import socket
 import threading
 import time
-from pathlib import Path
 
 from .config import JOB_ID_RE, TRANSFER_HOST
 from .runtime import _run, _session_public
@@ -182,18 +180,26 @@ def _job_info_payload(raw_job_id: str) -> dict:
         "raw": out,
     }
 
-def _load_payload() -> dict:
-    cpu_count = os.cpu_count() or 0
+def _load_payload(remote: bool = True) -> dict:
+    """Load of the Apuana login node.
+
+    The server used to run on the login node itself and read /proc/loadavg
+    locally; now it runs on the user's computer (where Windows has neither
+    /proc nor os.getloadavg), so the numbers come from the SSH session.
+    """
+    cpu_count = 0
     load1 = load5 = load15 = 0.0
-    try:
-        # Linux
-        parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
-        load1, load5, load15 = float(parts[0]), float(parts[1]), float(parts[2])
-    except Exception:
+    if remote:
+        rc, out, _ = _run(["bash", "-lc", "cat /proc/loadavg; nproc"], timeout=6)
+        lines = out.splitlines() if rc == 0 else []
         try:
-            # macOS / BSD via uptime -s not available; use getloadavg()
-            load1, load5, load15 = os.getloadavg()
-        except Exception:
+            parts = lines[0].split()
+            load1, load5, load15 = float(parts[0]), float(parts[1]), float(parts[2])
+        except (IndexError, ValueError):
+            pass
+        try:
+            cpu_count = int(lines[1].strip())
+        except (IndexError, ValueError):
             pass
 
     return {
@@ -237,7 +243,7 @@ def _resources_payload() -> dict:
             "pending": _resource_summary([]),
             "current_user": _resource_summary([]),
             "by_user": [],
-            "login_cpu": _load_payload(),
+            "login_cpu": _load_payload(remote=False),
         }
 
     jobs = []
@@ -399,6 +405,9 @@ def _job_gpu_payload(raw_job_id: str) -> dict:
     cmd = [
         "srun",
         "--immediate=1",
+        "--overlap",
+        "--ntasks=1",
+        "--cpus-per-task=1",
         f"--jobid={base_job_id}",
         "bash",
         "-lc",
@@ -407,10 +416,14 @@ def _job_gpu_payload(raw_job_id: str) -> dict:
     rc, out, err = _run(cmd, timeout=12)
     csv_out, _, smi_raw = (out or "").partition("--APUANA-NVIDIA-SMI--")
     gpus = _parse_nvidia_smi_csv(csv_out) if rc == 0 else []
-    if rc != 0 or not gpus:
+    transport_failed = rc == 124 or bool(re.search(r"communication connection failure|timed out|timeout", err or "", re.I))
+    if (rc != 0 or not gpus) and not transport_failed:
         fallback_cmd = [
             "srun",
             "--immediate=1",
+            "--overlap",
+            "--ntasks=1",
+            "--cpus-per-task=1",
             f"--jobid={base_job_id}",
             "nvidia-smi",
             "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
@@ -422,9 +435,17 @@ def _job_gpu_payload(raw_job_id: str) -> dict:
             smi_raw = ""
             gpus = _parse_nvidia_smi_csv(fallback_out)
     job_info = _job_info_payload(base_job_id)
+    error = ""
+    if not (rc == 0 and gpus):
+        error = (
+            "O nó alocado não respondeu à consulta GPU. Tente novamente em alguns segundos."
+            if transport_failed else (err or out or "No GPU telemetry returned.")
+        )
     return {
         "ok": rc == 0 and bool(gpus),
-        "error": "" if rc == 0 and gpus else (err or out or "No GPU telemetry returned."),
+        "error": error,
+        "reason_code": "transport_timeout" if transport_failed else ("collection_failed" if error else ""),
+        "retry_after": 30 if transport_failed else 15,
         "job_id": job_id,
         "base_job_id": base_job_id,
         "command": " ".join(cmd),

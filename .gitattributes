@@ -1,0 +1,18 @@
+# Scripts and templates run on the Linux cluster or under bash: always LF,
+# even when Git for Windows checks out with core.autocrlf=true.
+* text=auto eol=lf
+
+# Windows-only launchers need CRLF (cmd.exe label lookup breaks with LF).
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.vbs text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.woff binary
+*.woff2 binary

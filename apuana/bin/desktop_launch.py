@@ -3,20 +3,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import html
 import json
 import os
 import platform
-import shutil
-import socket
 import subprocess
 import sys
 import threading
-import time
 import traceback
-import urllib.request
-import webbrowser
 from pathlib import Path
 
 
@@ -24,28 +18,25 @@ FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
 ROOT = BUNDLE_ROOT if FROZEN else Path(__file__).resolve().parents[2]
 DASHBOARD_DIR = ROOT / "apuana" / "dashboard"
+SERVER_DIR = DASHBOARD_DIR / "server"
 APP_ICON_PNG = ROOT / "apuana" / "dashboard" / "static" / "assets" / "apuana-app-icon.png"
-REQUIREMENTS = ROOT / "requirements.txt"
+REQUIREMENTS_FILES = (ROOT / "requirements.txt", ROOT / "requirements-desktop.txt")
 VENV_DIR = ROOT / ".venv"
 MARKER = VENV_DIR / ".apuana-monitor-deps.json"
 if str(DASHBOARD_DIR) not in sys.path:
     sys.path.insert(0, str(DASHBOARD_DIR))
 
+from server import platform_compat as pc  # noqa: E402  (stdlib only)
+
 
 def log_file() -> Path:
-    system = platform.system().lower()
-    if system == "darwin":
-        base = Path.home() / "Library" / "Logs" / "Apuana Monitor"
-    elif os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Apuana Monitor" / "logs"
-    else:
-        base = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "apuana-monitor"
-    base.mkdir(parents=True, exist_ok=True)
-    return base / "desktop-launch.log"
+    return pc.log_dir() / "desktop-launch.log"
 
 
 def log(message: str) -> None:
     try:
+        import time
+
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with log_file().open("a", encoding="utf-8") as file:
             file.write(f"[{stamp}] {message}\n")
@@ -53,77 +44,30 @@ def log(message: str) -> None:
         pass
 
 
-def venv_python() -> Path:
-    if os.name == "nt":
-        return VENV_DIR / "Scripts" / "python.exe"
-    return VENV_DIR / "bin" / "python"
+def venv_python(windowed: bool = False) -> Path:
+    return pc.venv_python(VENV_DIR, windowed=windowed)
 
 
 def requirements_hash() -> str:
-    return hashlib.sha256(REQUIREMENTS.read_bytes()).hexdigest()
+    return pc.requirements_hash(REQUIREMENTS_FILES)
 
 
 def deps_are_ready() -> bool:
     if FROZEN:
         return True
     python = venv_python()
-    if not python.exists():
+    if not python.is_file():
+        return False
+    try:
+        if pc.run_cmd([str(python), "-c", "import sys"], timeout=8).returncode != 0:
+            return False
+    except (OSError, subprocess.SubprocessError):
         return False
     try:
         marker = json.loads(MARKER.read_text(encoding="utf-8"))
     except Exception:
         return False
     return marker.get("requirements_sha256") == requirements_hash()
-
-
-def local_port_is_open(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.12)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
-
-
-def wait_for_local_port(port: int, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if local_port_is_open(port):
-            return True
-        time.sleep(0.025)
-    return local_port_is_open(port)
-
-
-def dashboard_responds(port: int) -> bool:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=0.6) as response:
-            body = response.read(4096).decode("utf-8", errors="ignore")
-        return "Apuana Monitor" in body
-    except Exception:
-        return False
-
-
-def dashboard_has_snapshot(port: int) -> bool:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api", timeout=0.8) as response:
-            payload = json.loads(response.read(4096).decode("utf-8", errors="ignore") or "{}")
-        return bool(payload.get("ts"))
-    except Exception:
-        return False
-
-
-def select_port(preferred: int) -> int:
-    if not local_port_is_open(preferred):
-        return preferred
-    if dashboard_responds(preferred) and dashboard_has_snapshot(preferred):
-        return preferred
-
-    for candidate in [8520, *range(8502, 8520), *range(8521, 8600)]:
-        if not local_port_is_open(candidate):
-            log(f"preferred port {preferred} is occupied by another service; using {candidate}")
-            return candidate
-        if dashboard_responds(candidate) and dashboard_has_snapshot(candidate):
-            log(f"preferred port {preferred} is occupied; reusing Apuana on {candidate}")
-            return candidate
-
-    raise RuntimeError("no available local port for Apuana Monitor")
 
 
 def loading_page_html(status: str = "Preparando o servidor local.") -> str:
@@ -157,28 +101,29 @@ def error_page_html(message: str) -> str:
     return loading_page_html(safe_message).replace('<div class="spinner"></div>', "")
 
 
+def server_env(port: int) -> dict:
+    env = pc.utf8_env()
+    env["SLURM_MONITOR_PORT"] = str(port)
+    # Launcher-started servers exit once every window/tab has been closed for a while.
+    env.setdefault(pc.IDLE_EXIT_ENV, str(pc.DEFAULT_IDLE_EXIT_SECONDS))
+    return env
+
+
 def start_server(port: int) -> subprocess.Popen:
     if FROZEN:
         raise RuntimeError("frozen app uses start_bundled_server")
-
-    env = os.environ.copy()
-    env["SLURM_MONITOR_PORT"] = str(port)
     try:
         output = log_file().open("a", encoding="utf-8")
     except Exception:
-        output = subprocess.DEVNULL
-    kwargs = {
-        "cwd": str(DASHBOARD_DIR),
-        "env": env,
-        "stdin": subprocess.DEVNULL,
-        "stdout": output,
-        "stderr": output,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    else:
-        kwargs["start_new_session"] = True
-    return subprocess.Popen([str(venv_python()), "-m", "server"], **kwargs)
+        output = None
+    # python.exe (not pythonw.exe) with a hidden console: ssh.exe children
+    # inherit it instead of opening visible windows on Windows.
+    return pc.spawn_detached(
+        [str(venv_python()), "-m", "server"],
+        cwd=str(DASHBOARD_DIR),
+        env=server_env(port),
+        output=output,
+    )
 
 
 class BundledServerProcess:
@@ -210,8 +155,10 @@ def start_bundled_server(port: int) -> BundledServerProcess:
 
 def bootstrap_command() -> list[str]:
     run_py = ROOT / "run.py"
-    if not getattr(sys, "frozen", False):
+    if not FROZEN:
         return [sys.executable, str(run_py), "--prepare-only"]
+    import shutil
+
     for name in ("python3", "python"):
         executable = shutil.which(name)
         if executable:
@@ -221,29 +168,68 @@ def bootstrap_command() -> list[str]:
 
 def delegate_to_bootstrap() -> int:
     log("dependencies are not ready; delegating to bootstrap")
-    return subprocess.call(bootstrap_command())
+    try:
+        output = log_file().open("a", encoding="utf-8")
+    except Exception:
+        output = subprocess.DEVNULL
+    return subprocess.call(
+        bootstrap_command(),
+        stdin=subprocess.DEVNULL,
+        stdout=output,
+        stderr=output,
+        env=pc.utf8_env(),
+        **pc.no_window_kwargs(),
+    )
+
+
+def running_in_venv() -> bool:
+    try:
+        return Path(sys.prefix).resolve() == VENV_DIR.resolve()
+    except Exception:
+        return False
 
 
 def relaunch_with_venv_python() -> None:
-    if FROZEN:
+    if FROZEN or running_in_venv():
         return
-
-    python = venv_python()
+    # pythonw.exe on Windows: the desktop app must not own a console window.
+    python = venv_python(windowed=True)
+    if not python.exists():
+        python = venv_python()
     if not python.exists():
         return
+    log(f"relaunching desktop app with virtualenv python: {python}")
+    pc.relaunch(python, [Path(__file__).resolve()])
 
-    try:
-        current = Path(sys.executable).resolve()
-        target = python.resolve()
-    except Exception:
-        current = Path(sys.executable)
-        target = python
 
-    if current == target:
-        return
+class DesktopApi:
+    """Methods exposed to the page as window.pywebview.api.*"""
 
-    log(f"relaunching desktop app with virtualenv python: {target}")
-    os.execv(str(python), [str(python), str(Path(__file__).resolve())])
+    def __init__(self) -> None:
+        self._window = None
+
+    def _attach(self, window) -> None:
+        self._window = window
+
+    def choose_folder(self) -> dict:
+        import webview
+
+        if self._window is None:
+            return {"ok": False, "path": "", "error": "Native window is not ready."}
+        dialog = getattr(getattr(webview, "FileDialog", None), "FOLDER", None)
+        if dialog is None:
+            dialog = webview.FOLDER_DIALOG
+        try:
+            selected = self._window.create_file_dialog(dialog)
+        except Exception as exc:
+            return {"ok": False, "path": "", "error": f"Could not open local folder picker: {exc}"}
+        if not selected:
+            return {"ok": False, "path": "", "canceled": True, "error": "Folder selection canceled."}
+        raw = selected[0] if isinstance(selected, (list, tuple)) else selected
+        path = Path(str(raw)).resolve()
+        if not path.is_dir():
+            return {"ok": False, "path": str(path), "error": f"Selected path is not a directory: {path}"}
+        return {"ok": True, "path": str(path), "error": ""}
 
 
 def open_app_window(url: str, port: int, wait_for_ready: bool = True) -> bool:
@@ -264,6 +250,7 @@ def open_app_window(url: str, port: int, wait_for_ready: bool = True) -> bool:
             except Exception as exc:
                 log(f"macOS app icon setup skipped: {exc}")
 
+        api = DesktopApi()
         window_kwargs = {
             "title": "Apuana Monitor",
             "width": 1280,
@@ -271,74 +258,51 @@ def open_app_window(url: str, port: int, wait_for_ready: bool = True) -> bool:
             "min_size": (960, 640),
             "confirm_close": False,
             "background_color": "#080d0a",
+            "js_api": api,
         }
-        if wait_for_ready and not local_port_is_open(port):
-            window = webview.create_window(
-                html=loading_page_html(),
-                **window_kwargs,
-            )
+        needs_wait = wait_for_ready and not pc.local_port_is_open(port)
+        if needs_wait:
+            window = webview.create_window(html=loading_page_html(), **window_kwargs)
         else:
-            window = webview.create_window(
-                url=url,
-                **window_kwargs,
-            )
-        if APP_ICON_PNG.exists():
-            try:
-                window.icon = str(APP_ICON_PNG)
-            except Exception:
-                pass
+            window = webview.create_window(url=url, **window_kwargs)
+        api._attach(window)
 
         def load_when_ready() -> None:
-            if wait_for_ready and not wait_for_local_port(port, 10.0):
+            if not pc.wait_for_local_port(port, 20.0):
                 window.load_html(error_page_html("Nao foi possivel iniciar o servidor local. Consulte o log do Apuana Monitor."))
                 return
             window.load_url(url)
 
-        webview_kwargs = {"debug": False}
+        storage = pc.app_data_dir() / "webview"
+        storage.mkdir(parents=True, exist_ok=True)
+        webview_kwargs = {
+            "debug": False,
+            # Keep localStorage (login hint, settings) between launches; the
+            # pywebview default is a throwaway private profile.
+            "private_mode": False,
+            "storage_path": str(storage),
+        }
+        if APP_ICON_PNG.exists():
+            webview_kwargs["icon"] = str(APP_ICON_PNG)
         if platform.system().lower() == "darwin":
             os.environ.pop("PYWEBVIEW_GUI", None)
 
-        if wait_for_ready and not local_port_is_open(port):
-            webview.start(load_when_ready, **webview_kwargs)
-        else:
-            webview.start(**webview_kwargs)
+        try:
+            if needs_wait:
+                webview.start(load_when_ready, **webview_kwargs)
+            else:
+                webview.start(**webview_kwargs)
+        except TypeError:
+            # Older pywebview without icon/storage arguments.
+            webview_kwargs.pop("icon", None)
+            if needs_wait:
+                webview.start(load_when_ready, **webview_kwargs)
+            else:
+                webview.start(**webview_kwargs)
         return True
     except Exception as exc:
         log(f"pywebview window failed: {exc}")
         return False
-
-
-def open_browser_dashboard(url: str) -> None:
-    system = platform.system().lower()
-    commands: list[list[str]] = []
-
-    if system == "darwin":
-        commands = [["open", url]]
-    elif os.name == "nt":
-        try:
-            os.startfile(url)  # type: ignore[attr-defined]
-            return
-        except Exception:
-            commands = [["cmd", "/c", "start", "", url]]
-    else:
-        commands = [
-            ["xdg-open", url],
-            ["gio", "open", url],
-            ["kde-open", url],
-            ["sensible-browser", url],
-            ["x-www-browser", url],
-        ]
-
-    for command in commands:
-        if command[0] != "cmd" and not shutil.which(command[0]):
-            continue
-        try:
-            subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return
-        except Exception as exc:
-            log(f"browser opener failed {' '.join(command)}: {exc}")
-
-    webbrowser.open(url)
 
 
 def open_dashboard(url: str, port: int, wait_for_ready: bool = True) -> bool:
@@ -348,30 +312,33 @@ def open_dashboard(url: str, port: int, wait_for_ready: bool = True) -> bool:
         log("native app window failed and browser fallback is disabled")
         return False
     log("native app window could not be opened; falling back to browser")
-    open_browser_dashboard(url)
+    if wait_for_ready:
+        pc.wait_for_local_port(port, 20.0)
+    pc.open_url(url, log)
     return True
 
 
 def main() -> int:
     requested_port = int(os.environ.get("SLURM_MONITOR_PORT", "8501"))
-    port = select_port(requested_port)
-    url = f"http://127.0.0.1:{port}/"
-    log(f"desktop launcher started for {url}")
+    log(f"desktop launcher started ({sys.executable})")
 
     if not deps_are_ready():
         code = delegate_to_bootstrap()
         if code != 0 or not deps_are_ready():
             log(f"bootstrap failed with code {code}")
-            return code
+            return code or 1
     relaunch_with_venv_python()
 
-    if local_port_is_open(port):
-        log("server already running; opening dashboard")
+    fingerprint = pc.code_fingerprint(SERVER_DIR)
+    port, reuse = pc.resolve_server_port(requested_port, fingerprint, log)
+    url = f"http://127.0.0.1:{port}/"
+
+    if reuse:
+        log(f"server already running at {url}; opening dashboard")
         return 0 if open_dashboard(url, port, wait_for_ready=False) else 1
 
-    log("starting local server")
+    log(f"starting local server at {url}")
     process = start_bundled_server(port) if FROZEN else start_server(port)
-    log("opening dashboard app window")
     opened = open_dashboard(url, port, wait_for_ready=True)
     code = 0 if process.poll() is None else process.returncode or 0
     if not opened and code == 0:
@@ -383,6 +350,8 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except SystemExit:
+        raise
     except Exception:
         log(traceback.format_exc())
         raise

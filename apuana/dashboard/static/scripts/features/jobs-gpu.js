@@ -205,6 +205,7 @@ function renderGpuResult(data) {
     response:data,
     raw,
     loadingId:'',
+    receivedAt:data.received_at_ms || gpuState.receivedAt || Date.now(),
   };
   $('gpu-output').textContent = raw;
   $('gpu-output').hidden = !gpuState.rawVisible || !raw;
@@ -221,7 +222,10 @@ function renderGpuResult(data) {
       fetchJobGpu(liveFallback);
       return;
     }
-    $('gpu-status').innerHTML = `<div class="alert a-warn">${esc(data.error || 'GPU telemetry unavailable for this job.')}</div>`;
+    const message = data.reason_code === 'transport_timeout'
+      ? 'O nó alocado não respondeu à consulta GPU. Nova tentativa automática em 30 segundos.'
+      : (data.error || 'GPU telemetry unavailable for this job.');
+    $('gpu-status').innerHTML = `<div class="alert a-warn">${esc(message)}</div>`;
     $('gpu-cards').innerHTML = '';
     return;
   }

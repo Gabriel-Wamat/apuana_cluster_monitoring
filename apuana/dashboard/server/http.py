@@ -1,9 +1,16 @@
 import json
+import os
 import secrets
 import shlex
+import socket
 import socketserver
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+from . import platform_compat
 
 from .config import AUTH_HEADER, SSH_HOST, STATIC_ROOT, STATIC_TYPES, TRANSFER_HOST
 from .code_browser import (
@@ -38,6 +45,7 @@ from .research import (
 )
 from .runtime import (
     _auto_login_session,
+    _close_quietly,
     _clear_session,
     _connect_ssh,
     _delete_saved_password,
@@ -47,6 +55,7 @@ from .runtime import (
     _session_public,
     _session_token,
     _set_session,
+    connection_error_kind,
 )
 from .slurm import _cache, _job_gpu_payload, _job_info_payload, _lock, _normalize_job_id
 from .terminal import (
@@ -119,33 +128,58 @@ def _parse_multipart_upload(headers, rfile) -> tuple[str, list]:
     return remote_path, files
 
 
+# Identifies the running server code; launchers replace servers running other code.
+SERVER_VERSION = platform_compat.code_fingerprint(Path(__file__).resolve().parent)
+
+_activity_lock = threading.Lock()
+_activity = {"last": time.monotonic(), "inflight": 0}
+
+
+def _activity_begin() -> None:
+    with _activity_lock:
+        _activity["inflight"] += 1
+        _activity["last"] = time.monotonic()
+
+
+def _activity_end() -> None:
+    with _activity_lock:
+        _activity["inflight"] = max(0, _activity["inflight"] - 1)
+        _activity["last"] = time.monotonic()
+
+
+def idle_seconds() -> float:
+    """Seconds since the last HTTP request finished (0 while one is running)."""
+    with _activity_lock:
+        if _activity["inflight"]:
+            return 0.0
+        return time.monotonic() - _activity["last"]
+
+
+def request_server_shutdown(server) -> None:
+    def stop() -> None:
+        try:
+            _terminal_close_active()
+        except Exception:
+            pass
+        _clear_session()
+        server.shutdown()
+
+    threading.Thread(target=stop, name="apuana-shutdown", daemon=True).start()
+
+
 def _login_failure_payload(exc: Exception) -> tuple[int, dict]:
     detail = str(exc).strip()
-    lower = detail.lower()
-    auth_markers = (
-        "authentication failed",
-        "auth failed",
-        "permission denied",
-        "bad authentication type",
-        "invalid password",
-    )
-    network_markers = (
-        "timed out",
-        "timeout",
-        "no route to host",
-        "network is unreachable",
-        "name or service not known",
-        "temporary failure in name resolution",
-        "connection refused",
-        "connection reset",
-        "connection aborted",
-        "could not establish connection",
-        "unable to connect",
-        "nodename nor servname provided",
-        "socket is closed",
-    )
+    kind = connection_error_kind(exc)
 
-    if any(marker in lower for marker in auth_markers):
+    if kind == "config":
+        return 500, {
+            "ok": False,
+            "code": "ssh_host_missing",
+            "error": detail,
+            "detail": detail,
+        }
+
+    if kind == "auth":
         return 401, {
             "ok": False,
             "code": "ssh_auth_failed",
@@ -153,7 +187,7 @@ def _login_failure_payload(exc: Exception) -> tuple[int, dict]:
             "detail": detail,
         }
 
-    if any(marker in lower for marker in network_markers):
+    if kind == "network":
         return 503, {
             "ok": False,
             "code": "vpn_unreachable",
@@ -169,6 +203,13 @@ def _login_failure_payload(exc: Exception) -> tuple[int, dict]:
     }
 
 class Handler(BaseHTTPRequestHandler):
+    def handle_one_request(self):
+        _activity_begin()
+        try:
+            super().handle_one_request()
+        finally:
+            _activity_end()
+
     def _read_json_body(self) -> dict:
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -206,6 +247,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         parsed = urlparse(self.path)
+
+        if parsed.path == platform_compat.SHUTDOWN_PATH:
+            launcher = self.headers.get(platform_compat.LAUNCHER_HEADER) == "1"
+            if not self._is_local_request() or not launcher or self.headers.get("Origin"):
+                self._json(403, {"ok": False, "error": "Shutdown is only available to the local launcher."})
+                return
+            self._json(200, {"ok": True})
+            request_server_shutdown(self.server)
+            return
 
         if parsed.path == "/api/auth/auto":
             if not self._is_local_request():
@@ -248,12 +298,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "Senha SSH obrigatória."})
                 return
 
+            client = None
             try:
                 client = _connect_ssh(host, login, password)
                 stdin, stdout, stderr = client.exec_command("echo $HOME", timeout=6)
                 _ = stdin, stderr
                 home = stdout.read().decode("utf-8", errors="replace").strip() or f"/home/{login}"
             except Exception as exc:
+                _close_quietly(client)
                 code, payload = _login_failure_payload(exc)
                 self._json(code, payload)
                 return
@@ -463,7 +515,18 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
 
-        if parsed.path in ("/", "/index.html"):
+        if parsed.path == platform_compat.HEALTH_PATH:
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    "app": platform_compat.APP_ID,
+                    "version": SERVER_VERSION,
+                    "pid": os.getpid(),
+                    "session": bool(_session_token()),
+                },
+            )
+        elif parsed.path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", _index_html_bytes())
         elif parsed.path.startswith("/static/"):
             self._send_static(parsed.path.removeprefix("/static/"))
@@ -726,3 +789,16 @@ class Handler(BaseHTTPRequestHandler):
 
 class _Server(socketserver.ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    # On Windows SO_REUSEADDR lets a second process bind a port that is already
+    # listening, and requests then alternate between two servers.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        # HTTPServer.server_bind() would call socket.getfqdn(), a reverse DNS
+        # lookup that can stall startup on VPN-managed resolvers.
+        self.server_name = host
+        self.server_port = port

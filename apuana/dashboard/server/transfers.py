@@ -8,8 +8,9 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 
+from . import platform_compat
 from .config import TRANSFER_HOST
-from .runtime import _connect_ssh, _session, _session_client, _session_lock, _session_public
+from .runtime import _session_client, _session_public, _session_ssh_client
 
 _transfer_task_lock = threading.Lock()
 _transfer_tasks: dict[str, dict] = {}
@@ -76,13 +77,96 @@ def _ensure_session_ssh_client():
     session = _session_client()
     if not session.get("token"):
         raise RuntimeError("SSH login required before executing transfers.")
-    client = session.get("client")
-    transport = client.get_transport() if client else None
-    if client is None or transport is None or not transport.is_active():
-        client = _connect_ssh(session["host"], session["login"], session["password"])
-        with _session_lock:
-            _session["client"] = client
-    return client, session
+    return _session_ssh_client(session), session
+
+
+class _OpenSshSftpChannel:
+    """Socket-like pipe pair for Paramiko's SFTP client over ``ssh -s <target> sftp``.
+
+    Used when the session was authenticated by the system OpenSSH client only
+    (ssh config aliases, ProxyJump, agent keys Paramiko cannot use) and rsync is
+    unavailable, which is always the case on Windows.
+    """
+
+    def __init__(self, target: str) -> None:
+        command = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=30",
+            "-s", target, "sftp",
+        ]
+        self.proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            **platform_compat.no_window_kwargs(),
+        )
+        self._stderr = bytearray()
+        threading.Thread(target=self._drain_stderr, daemon=True).start()
+
+    def _drain_stderr(self) -> None:
+        try:
+            while True:
+                chunk = self.proc.stderr.read(4096)
+                if not chunk:
+                    return
+                if len(self._stderr) < 16384:
+                    self._stderr.extend(chunk)
+        except Exception:
+            return
+
+    def stderr_text(self) -> str:
+        return bytes(self._stderr).decode("utf-8", errors="replace").strip()
+
+    def send(self, data: bytes) -> int:
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+        return len(data)
+
+    def recv(self, size: int) -> bytes:
+        return self.proc.stdout.read(size) or b""
+
+    def close(self) -> None:
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=3)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+def _open_sftp():
+    """Return (sftp, session, extra_closer) using Paramiko or, if needed, system OpenSSH."""
+    session = _session_client()
+    if not session.get("token"):
+        raise RuntimeError("SSH login required before executing transfers.")
+    paramiko_error: Exception | None = None
+    if not (session.get("auth_mode") == "openssh" and session.get("client") is None):
+        try:
+            client, session = _ensure_session_ssh_client()
+            return client.open_sftp(), session, None
+        except Exception as exc:
+            paramiko_error = exc
+    if not _uses_external_ssh_session(session):
+        raise paramiko_error or RuntimeError("SSH login required before executing transfers.")
+
+    import paramiko
+
+    channel = _OpenSshSftpChannel(session["ssh_target"])
+    try:
+        return paramiko.SFTPClient(channel), session, channel
+    except Exception as exc:
+        channel.close()
+        detail = channel.stderr_text() or str(exc) or exc.__class__.__name__
+        raise RuntimeError(f"OpenSSH SFTP failed: {detail}") from exc
 
 
 def _sftp_is_dir(sftp, remote_path: str) -> bool:
@@ -118,7 +202,7 @@ def _download_remote_tree(sftp, remote_path: str, local_path: Path) -> tuple[int
     dirs += 1
     for entry in sftp.listdir_attr(remote_path):
         child_remote = f"{remote_path.rstrip('/')}/{entry.filename}"
-        child_local = local_path / entry.filename
+        child_local = local_path / platform_compat.safe_local_filename(entry.filename)
         if stat.S_ISDIR(entry.st_mode):
             c_files, c_dirs = _download_remote_tree(sftp, child_remote, child_local)
             files += c_files
@@ -166,8 +250,7 @@ def _execute_transfer(mode: str, local_path: str, remote_path: str, include_cont
     local_target = Path(os.path.expandvars(os.path.expanduser(normalized_local.rstrip("/")))).resolve(strict=False)
 
     try:
-        client, active_session = _ensure_session_ssh_client()
-        sftp = client.open_sftp()
+        sftp, active_session, extra_closer = _open_sftp()
     except Exception as exc:
         return {"ok": False, "error": f"Failed to open SFTP session: {exc}"}
 
@@ -177,7 +260,9 @@ def _execute_transfer(mode: str, local_path: str, remote_path: str, include_cont
             if not _sftp_is_dir(sftp, normalized_remote):
                 destination = local_target
                 if destination.exists() and destination.is_dir():
-                    destination = destination / PurePosixPath(normalized_remote).name
+                    destination = destination / platform_compat.safe_local_filename(
+                        PurePosixPath(normalized_remote.rstrip("/")).name
+                    )
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 sftp.get(normalized_remote.rstrip("/"), str(destination))
                 summary = f"Downloaded file to {destination}"
@@ -192,7 +277,7 @@ def _execute_transfer(mode: str, local_path: str, remote_path: str, include_cont
                     dirs = 0
                     for entry in sftp.listdir_attr(remote_dir):
                         child_remote = f"{remote_dir}/{entry.filename}"
-                        child_local = base_local / entry.filename
+                        child_local = base_local / platform_compat.safe_local_filename(entry.filename)
                         if stat.S_ISDIR(entry.st_mode):
                             c_files, c_dirs = _download_remote_tree(sftp, child_remote, child_local)
                             files += c_files
@@ -203,7 +288,7 @@ def _execute_transfer(mode: str, local_path: str, remote_path: str, include_cont
                             files += 1
                     summary = f"Downloaded directory contents to {base_local}"
                 else:
-                    base_local = local_target / PurePosixPath(remote_dir).name
+                    base_local = local_target / platform_compat.safe_local_filename(PurePosixPath(remote_dir).name)
                     files, dirs = _download_remote_tree(sftp, remote_dir, base_local)
                     summary = f"Downloaded directory to {base_local}"
         else:
@@ -269,6 +354,8 @@ def _execute_transfer(mode: str, local_path: str, remote_path: str, include_cont
             sftp.close()
         except Exception:
             pass
+        if extra_closer is not None:
+            extra_closer.close()
 
 
 def _remote_spec(login: str, host: str, remote_path: str) -> str:
@@ -322,17 +409,22 @@ def _build_rsync_env(password: str, base_command: list, display: str) -> tuple[l
     return command, env, auth_method, askpass_path
 
 
+def _rsync_binary() -> str:
+    """rsync on macOS/Linux; never on Windows.
+
+    Windows rsync builds (cwRsync, MSYS2, Cygwin) read "C:\\..." as a remote host
+    "C", pair badly with Windows OpenSSH and cannot run the POSIX askpass
+    script, so transfers there always use SFTP.
+    """
+    if platform_compat.IS_WINDOWS or os.environ.get("APUANA_MONITOR_FORCE_SFTP") == "1":
+        return ""
+    return shutil.which("rsync") or ""
+
+
 def _run_rsync(command: list, display: str, env: dict, auth_method: str, askpass_path: str) -> dict:
     """Executa rsync e retorna payload padronizado."""
     try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=60 * 60,
-            check=False,
-            env=env,
-        )
+        result = platform_compat.run_cmd(command, timeout=60 * 60, env=env)
     except subprocess.TimeoutExpired:
         return {"ok": False, "command": display, "error": "rsync timed out.", "stdout": "", "stderr": ""}
     except Exception as exc:
@@ -348,7 +440,7 @@ def _run_rsync(command: list, display: str, env: dict, auth_method: str, askpass
         stderr = result.stderr.strip()
         hint = f" Auth attempted with {auth_method}."
         if "Permission denied" in stderr or "password" in stderr.lower() or "askpass" in stderr.lower():
-            hint += " The dashboard uses the login and password captured on the SSH screen; if this Mac blocks non-interactive password prompts, install sshpass or configure an SSH key for this user."
+            hint += " The dashboard uses the login and password captured on the SSH screen; if this computer blocks non-interactive password prompts, install sshpass or configure an SSH key for this user."
         return {
             "ok": False,
             "code": result.returncode,
@@ -401,7 +493,7 @@ def _execute_rsync_download(local_path: str, remote_path: str, include_contents:
     if local_err:
         return {"ok": False, "error": local_err}
 
-    rsync = shutil.which("rsync")
+    rsync = _rsync_binary()
     if not rsync:
         return _execute_transfer("download", local_path, remote_path, include_contents)
 
@@ -416,7 +508,7 @@ def _execute_rsync_download(local_path: str, remote_path: str, include_contents:
     return _run_rsync(command, display, env, auth_method, askpass_path)
 
 
-def _execute_rsync_upload(local_path: str, remote_path: str, include_contents: bool) -> dict:
+def _execute_rsync_upload(local_path: str, remote_path: str, include_contents: bool, *, append: bool = True) -> dict:
     session = _session_client()
     login = session.get("login") or ""
     host = TRANSFER_HOST or session.get("host") or ""
@@ -436,14 +528,14 @@ def _execute_rsync_upload(local_path: str, remote_path: str, include_contents: b
     if not local_target.exists():
         return {"ok": False, "error": f"Local path not found: {local_target}"}
 
-    rsync = shutil.which("rsync")
+    rsync = _rsync_binary()
     if not rsync:
         return _execute_transfer("upload", local_path, remote_path, include_contents)
 
     remote_spec = _remote_spec_for_session(session, login, host, normalized_remote)
     base_command = [
         rsync, _RSYNC_FLAGS, "-e", " ".join(_RSYNC_SSH_OPTIONS),
-        *_RSYNC_UPLOAD_OPTIONS,
+        *(_RSYNC_UPLOAD_OPTIONS if append else []),
         normalized_local,
         remote_spec,
     ]

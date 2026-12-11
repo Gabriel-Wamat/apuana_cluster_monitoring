@@ -26,6 +26,11 @@ initCustomSelect('remote-period', {
 setInterval(() => {
   if (typeof window.poll === 'function') window.poll();
 }, 5000);
+// Heartbeat: servers started by the desktop launcher exit after a long idle
+// period, so keep them alive while this page is open (login screen included).
+setInterval(() => {
+  fetch('/api/health', {cache: 'no-store'}).catch(() => {});
+}, 60000);
 
 document.querySelectorAll('[data-performance-mode]').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -121,6 +126,7 @@ $('remote-back')?.addEventListener('click', remoteExplorerBack);
 $('remote-forward')?.addEventListener('click', remoteExplorerForward);
 $('remote-home')?.addEventListener('click', remoteExplorerHome);
 $('remote-refresh')?.addEventListener('click', () => loadRemoteExplorer(undefined, undefined, {force: true}));
+$('remote-favorite-current')?.addEventListener('click', () => toggleRemoteFavorite(remoteExplorerState.path));
 $('remote-delete-cancel')?.addEventListener('click', closeRemoteDelete);
 $('remote-delete-confirm')?.addEventListener('click', confirmRemoteDelete);
 $('remote-edit-cancel')?.addEventListener('click', closeRemoteEdit);
