@@ -77,6 +77,26 @@ class TransferPortabilityTests(unittest.TestCase):
         targets = [Path(call.args[1]).name for call in sftp.get.call_args_list]
         self.assertEqual(["run_01_.log", "_CON"], targets)
 
+    def test_folder_upload_without_rsync_keeps_the_folder_name(self):
+        session = {"token": "tok", "login": "user", "host": "cluster", "home": "/home/user"}
+        for include_contents, expected in (
+            (False, "/home/user/exp/proj/a.txt"),
+            (True, "/home/user/exp/a.txt"),
+        ):
+            sftp = MagicMock()
+            with self.subTest(include_contents=include_contents), \
+                 tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(transfers, "_session_client", return_value=session), \
+                 patch.object(transfers, "_session_public", return_value=session), \
+                 patch.object(transfers, "_open_sftp", return_value=(sftp, session, None)), \
+                 patch.object(transfers, "_rsync_binary", return_value=""):
+                folder = Path(tmp) / "proj"
+                folder.mkdir()
+                (folder / "a.txt").write_text("x", encoding="utf-8")
+                result = transfers._execute_rsync_upload(str(folder), "/home/user/exp", include_contents)
+                self.assertTrue(result["ok"], result["error"])
+                self.assertEqual([expected], [call.args[1] for call in sftp.put.call_args_list])
+
     def test_openssh_only_session_uses_ssh_sftp_subsystem(self):
         session = {
             "token": "tok",

@@ -1,5 +1,7 @@
 import importlib.util
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 if importlib.util.find_spec("mcp") is None:
@@ -69,9 +71,11 @@ class ApuanaMcpTests(unittest.IsolatedAsyncioTestCase):
     @patch.object(app, "connect")
     @patch.object(app.transfers, "_execute_rsync_upload", return_value={"ok": True})
     def test_upload_resolves_home_and_updates_existing_files(self, upload, connect):
-        app.upload_files("/tmp/my project", "~/experiments")
-        upload.assert_called_once_with("/tmp/my project", "/home/user/experiments",
+        # "/tmp/..." is not absolute on Windows (no drive letter).
+        local = str(Path(tempfile.gettempdir()).resolve() / "my project")
+        app.upload_files(local, "~/experiments")
+        upload.assert_called_once_with(local, "/home/user/experiments",
                                       False, append=False)
         with self.assertRaises(ValueError):
-            app.upload_files("/tmp/my project", "../outside")
+            app.upload_files(local, "../outside")
 

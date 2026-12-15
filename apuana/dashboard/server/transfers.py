@@ -530,7 +530,9 @@ def _execute_rsync_upload(local_path: str, remote_path: str, include_contents: b
 
     rsync = _rsync_binary()
     if not rsync:
-        return _execute_transfer("upload", local_path, remote_path, include_contents)
+        # normalized_remote ends with "/", so a folder lands inside the
+        # destination (exp/proj/...) exactly like the rsync command below.
+        return _execute_transfer("upload", local_path, normalized_remote, include_contents)
 
     remote_spec = _remote_spec_for_session(session, login, host, normalized_remote)
     base_command = [
