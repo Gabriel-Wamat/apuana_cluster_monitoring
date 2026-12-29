@@ -166,8 +166,12 @@ test('quota display separates personal limits and shared disk capacity', () => {
   assert.match(panel.innerHTML, /136 GiB/);
   assert.match(panel.innerHTML, /64 GiB/);
   assert.match(panel.innerHTML, /at-limit/);
-  assert.match(panel.innerHTML, /Personal limit <b>Unavailable/);
-  assert.match(panel.innerHTML, /26 TiB used/);
+  assert.doesNotMatch(panel.innerHTML, /Home disk|Shared storage|26 TiB|Unavailable/);
+  context.renderQuota({limits: {}, usage: {}, disk: {used_kib: 1048576, hard_kib: 4194304}});
+  assert.match(panel.innerHTML, /Personal limit/);
+  assert.match(panel.innerHTML, /1 GiB<\/b> \/ 4 GiB used/);
+  context.renderQuota({limits: {}, usage: {}, disk: {used_kib: 0, hard_kib: 0, soft_kib: 0}});
+  assert.doesNotMatch(panel.innerHTML, /Home disk/);
   context.renderQuota(null);
   assert.equal(panel.hidden, true);
 });

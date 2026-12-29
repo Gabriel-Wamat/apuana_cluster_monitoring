@@ -504,22 +504,21 @@ function renderQuota(quota) {
       <td>${limits.mem_mb === null ? '∞' : quotaMemory(limits.mem_mb)}</td></tr>`;
   }).join('');
   const disk = quota.disk;
-  const shared = quota.shared;
-  const personal = disk
-    ? `Personal ${disk.hard_kib ? 'limit' : 'soft limit'} <b>${quotaMemory(disk.used_kib / 1024)} / ${quotaMemory((disk.hard_kib || disk.soft_kib) / 1024)}</b>`
-    : 'Personal limit <b>Unavailable</b>';
+  const diskLimit = disk?.hard_kib || disk?.soft_kib;
+  const diskRow = diskLimit > 0 && Number.isFinite(disk.used_kib)
+    ? `<div class="quota-disk"><strong>Home disk</strong>
+        <span>Personal ${disk.hard_kib ? 'limit' : 'soft limit'}</span>
+        <span class="quota-track"><i style="width:${Math.min(100, disk.used_kib / diskLimit * 100)}%"></i></span>
+        <span><b>${quotaMemory(disk.used_kib / 1024)}</b> / ${quotaMemory(diskLimit / 1024)} used</span>
+      </div>`
+    : '';
   const zeroAccounting = classes.every(name => quota.limits[name]?.accounted_mb === 0)
     && classes.some(name => quota.usage[name]?.mem_mb > 0);
-  const diskSize = value => esc(value).replace(/([KMGTPE])$/, ' $1iB');
   root.innerHTML = `<div class="quota-panel"><table aria-label="User quotas by QoS">
     <thead><tr><th>My quota</th><th>Jobs</th><th>GPUs</th><th>CPUs</th>
     <th>RAM requested</th><th>RAM limit${zeroAccounting ? ' ¹' : ''}</th></tr></thead>
     <tbody>${rows}</tbody></table>
-    <div class="quota-disk"><strong>Home disk</strong><span>${personal}</span>
-    <span class="quota-shared">Shared storage</span>
-    ${shared ? `<span class="quota-track"><i style="width:${Math.min(100, shared.pct)}%"></i></span>
-      <span><b>${diskSize(shared.used)}</b> / ${diskSize(shared.size)} used</span>
-      <span>${diskSize(shared.avail)} free</span>` : '<span>Unavailable</span>'}</div></div>
+    ${diskRow}</div>
     ${zeroAccounting ? '<p>¹ Slurm accounts for 0 GiB in both classes. Requested RAM is the sum for running jobs.</p>' : ''}`;
 }
 

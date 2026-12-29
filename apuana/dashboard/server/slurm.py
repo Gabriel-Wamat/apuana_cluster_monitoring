@@ -492,7 +492,7 @@ def _quota_limits(mount: str) -> dict:
     disk = None
     if mount:
         # Linux quota -w keeps long NFS filesystem names on the same line.
-        _, output, _ = _run(["quota", "-w", "-v", "-f", mount], timeout=4)
+        _, output, _ = _run(["quota", "-u", "-w", "-v", "-f", mount], timeout=4)
         for line in output.splitlines():
             match = re.match(r"^\s*\S+\s+(\d+)\*?\s+(\d+)\s+(\d+)\b", line)
             if match:
@@ -607,7 +607,7 @@ def _collect() -> None:
             quota = _quota_limits(mount)
             quota_key = key
             quota_updated = time.monotonic()
-        d["quota"] = {**quota, "shared": home_disk, "usage": _quota_usage(d["resources"], d["user"])}
+        d["quota"] = {**quota, "usage": _quota_usage(d["resources"], d["user"])}
 
         # memory — Linux: free -m; macOS: vm_stat
         d["mem"] = {}

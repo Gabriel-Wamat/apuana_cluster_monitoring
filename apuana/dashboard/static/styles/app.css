@@ -1508,8 +1508,7 @@ body[data-view="code"] .code-workspace{height:max(720px,calc(100vh - 70px))}
 .quota-disk,.quota-section p{color:var(--t2);font-size:12px}
 .quota-disk strong{font-size:13px;width:10%}
 .quota-disk b{margin-left:4px}
-.quota-shared{margin-left:auto}
-.quota-disk .quota-track{flex:0 1 16%}
+.quota-disk .quota-track{flex:1}
 .quota-disk i{background:var(--info)}
 .quota-section p{margin:8px 2px 0}
 @media(max-width:1030px){
