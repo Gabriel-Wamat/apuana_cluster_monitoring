@@ -237,8 +237,8 @@ body[data-view="code"] .main{padding:18px 28px 52px}
 
 /* initial loader */
 .initial-loader{position:fixed;inset:0;z-index:45;display:flex;align-items:center;
-  justify-content:center;background:var(--bg);transition:opacity .4s,visibility .4s}
-.initial-loader-hidden{opacity:0;visibility:hidden;pointer-events:none}
+  justify-content:center;background:var(--bg)}
+.initial-loader-hidden{display:none}
 .initial-loader-inner{display:flex;flex-direction:column;align-items:center;text-align:center}
 .loader-logo{width:96px;height:96px;display:block;object-fit:contain;margin-bottom:22px}
 .loader-ring{width:44px;height:44px;border:3px solid var(--bd);border-top-color:var(--p);

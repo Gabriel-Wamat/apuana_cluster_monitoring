@@ -7,11 +7,6 @@ function setInitialLoaderText(message, sub) {
 
 function showInitialLoader(message, sub) {
   waitingForFirstData = true;
-  _loaderShownAt = Date.now();
-  if (_loaderHideTimer) {
-    clearTimeout(_loaderHideTimer);
-    _loaderHideTimer = null;
-  }
   setInitialLoaderText(
     message || 'Carregando dados do cluster...',
     sub || 'Conectando ao Apuana via SSH'
@@ -21,15 +16,8 @@ function showInitialLoader(message, sub) {
 }
 
 function hideInitialLoader() {
-  if (!waitingForFirstData) return;
-  const delay = Math.max(0, LOADER_MIN_MS - (Date.now() - _loaderShownAt)) + 1000;
-  if (_loaderHideTimer) return;
-  _loaderHideTimer = setTimeout(() => {
-    waitingForFirstData = false;
-    _loaderHideTimer = null;
-    const el = $('initial-loader');
-    if (el) el.classList.add('initial-loader-hidden');
-  }, delay);
+  waitingForFirstData = false;
+  $('initial-loader')?.classList.add('initial-loader-hidden');
 }
 
 function normalizeLogin(login) {
@@ -83,13 +71,7 @@ function forceAuthRequired() {
   for (const values of Object.values(hist)) values.length = 0;
   renderQuota(null);
   clusterBootNoticeShown = false;
-  if (_loaderHideTimer) {
-    clearTimeout(_loaderHideTimer);
-    _loaderHideTimer = null;
-  }
-  waitingForFirstData = false;
-  const loader = $('initial-loader');
-  if (loader) loader.classList.add('initial-loader-hidden');
+  hideInitialLoader();
   persistAuthState();
   applyAuthUi();
 }
