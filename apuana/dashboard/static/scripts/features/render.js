@@ -466,11 +466,64 @@ function syncOverviewQueueHeight() {
 }
 
 /* render a specific view */
+function quotaMemory(mb) {
+  if (!Number.isFinite(mb)) return '—';
+  if (mb === 0) return '0 GiB';
+  return fmtMemMb(mb).replace('.0 ', ' ');
+}
+
+function quotaMeter(used, limit) {
+  const known = Number.isFinite(used) && limit > 0;
+  const percent = known ? Math.min(100, used / limit * 100) : 0;
+  const full = known && used >= limit;
+  const cap = limit === null ? '∞' : limit ?? '—';
+  return `<td><div class="quota-meter${full ? ' at-limit' : ''}">
+    <span class="quota-track" aria-hidden="true"><i style="width:${percent}%"></i></span>
+    <span><b>${used ?? '—'}</b> / ${cap}</span></div></td>`;
+}
+
+function renderQuota(quota) {
+  const root = $('my-quota');
+  if (!root) return;
+  root.hidden = !quota;
+  if (!quota) return;
+  const classes = ['simple', 'complex'];
+  const rows = classes.map(name => {
+    const usage = quota.usage[name] || {};
+    const limits = quota.limits[name] || {};
+    return `<tr><th scope="row">${name === 'simple' ? 'Simple' : 'Complex'}</th>
+      ${quotaMeter(usage.jobs, limits.jobs)}
+      ${quotaMeter(usage.gpus, limits.gpus)}
+      ${quotaMeter(usage.cpus, limits.cpus)}
+      <td><b>${quotaMemory(usage.mem_mb)}</b></td>
+      <td>${limits.mem_mb === null ? '∞' : quotaMemory(limits.mem_mb)}</td></tr>`;
+  }).join('');
+  const disk = quota.disk;
+  const shared = quota.shared;
+  const personal = disk
+    ? `Personal ${disk.hard_kib ? 'limit' : 'soft limit'} <b>${quotaMemory(disk.used_kib / 1024)} / ${quotaMemory((disk.hard_kib || disk.soft_kib) / 1024)}</b>`
+    : 'Personal limit <b>Unavailable</b>';
+  const zeroAccounting = classes.every(name => quota.limits[name]?.accounted_mb === 0)
+    && classes.some(name => quota.usage[name]?.mem_mb > 0);
+  const diskSize = value => esc(value).replace(/([KMGTPE])$/, ' $1iB');
+  root.innerHTML = `<div class="quota-panel"><table aria-label="User quotas by QoS">
+    <thead><tr><th>My quota</th><th>Jobs</th><th>GPUs</th><th>CPUs</th>
+    <th>RAM requested</th><th>RAM limit${zeroAccounting ? ' ¹' : ''}</th></tr></thead>
+    <tbody>${rows}</tbody></table>
+    <div class="quota-disk"><strong>Home disk</strong><span>${personal}</span>
+    <span class="quota-shared">Shared storage</span>
+    ${shared ? `<span class="quota-track"><i style="width:${Math.min(100, shared.pct)}%"></i></span>
+      <span><b>${diskSize(shared.used)}</b> / ${diskSize(shared.size)} used</span>
+      <span>${diskSize(shared.avail)} free</span>` : '<span>Unavailable</span>'}</div></div>
+    ${zeroAccounting ? '<p>¹ Slurm accounts for 0 GiB in both classes. Requested RAM is the sum for running jobs.</p>' : ''}`;
+}
+
 function renderView(name, d) {
   if (!d || !d.ts) return;
   const rows = d.queue?.rows || [];
 
   if (name === 'overview') {
+    renderQuota(d.quota);
     renderResources(d);
     renderQueuePerformance();
 
@@ -639,6 +692,7 @@ function showClusterBootNotice(d) {
   const notice = `<div class="alert a-warn">${esc(detail)}</div>`;
 
   if (kpis) kpis.innerHTML = '';
+  renderQuota(null);
   if (resource) resource.innerHTML = notice;
   if (users) users.innerHTML = notice;
   if (queue) queue.innerHTML = notice;

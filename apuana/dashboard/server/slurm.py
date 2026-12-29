@@ -230,7 +230,7 @@ def _current_login() -> str:
 
 def _resources_payload() -> dict:
     rc, out, err = _run(
-        ["squeue", "-h", "-o", "%i|%u|%P|%j|%T|%C|%m|%b|%D|%M|%R"], timeout=6
+        ["squeue", "-h", "-o", "%i|%u|%P|%j|%T|%C|%m|%b|%D|%M|%q|%R"], timeout=6
     )
     if rc != 0 or not _slurm_ok(err):
         return {
@@ -248,11 +248,11 @@ def _resources_payload() -> dict:
 
     jobs = []
     for line in out.splitlines():
-        parts = line.split("|", 10)
-        if len(parts) < 11:
+        parts = line.split("|", 11)
+        if len(parts) < 12:
             continue
 
-        job_id, user, partition, name, state, cpus, mem_raw, tres, nodes, runtime, reason = parts
+        job_id, user, partition, name, state, cpus, mem_raw, tres, nodes, runtime, qos, reason = parts
         cpu_count = _int(cpus)
         node_count = max(_int(nodes), 1)
         mem_mb = _memory_to_mb(mem_raw)
@@ -262,6 +262,7 @@ def _resources_payload() -> dict:
                 "job_id": job_id,
                 "user": user,
                 "partition": partition,
+                "qos": qos,
                 "name": name,
                 "state": state,
                 "cpus": cpu_count,
@@ -459,9 +460,63 @@ def _job_gpu_payload(raw_job_id: str) -> dict:
     }
 
 
+def _user_limits(output: str, uid: str) -> dict:
+    """Select only the signed-in user's Max*PU records from Slurm's controller."""
+    limits = {}
+    qos = ""
+    selected = False
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("QOS="):
+            qos = line[4:].split("(")[0]
+            selected = False
+        elif line.isdigit():
+            selected = line == uid and qos in ("simple", "complex")
+        elif selected and line.startswith(("MaxJobsPU=", "MaxTRESPU=")):
+            for key, cap, used in re.findall(r"(?:^|[,=])(MaxJobsPU|cpu|mem|gres/gpu)=(N|\d+)\((\d+)\)", line):
+                row = limits.setdefault(qos, {})
+                field = {"MaxJobsPU": "jobs", "gres/gpu": "gpus", "cpu": "cpus", "mem": "mem_mb"}[key]
+                row[field] = int(cap) if cap != "N" else None
+                if key == "mem":
+                    row["accounted_mb"] = int(used)
+    return limits
+
+
+def _quota_limits(mount: str) -> dict:
+    limits = {}
+    rc, uid, _ = _run(["id", "-u"], timeout=4)
+    if rc == 0 and uid.isdigit():
+        rc, output, _ = _run(["scontrol", "show", "assoc_mgr", "flags=qos"], timeout=6)
+        if rc == 0:
+            limits = _user_limits(output, uid)
+    disk = None
+    if mount:
+        # Linux quota -w keeps long NFS filesystem names on the same line.
+        _, output, _ = _run(["quota", "-w", "-v", "-f", mount], timeout=4)
+        for line in output.splitlines():
+            match = re.match(r"^\s*\S+\s+(\d+)\*?\s+(\d+)\s+(\d+)\b", line)
+            if match:
+                used, soft, hard = map(int, match.groups())
+                if hard or soft:
+                    disk = {"used_kib": used, "soft_kib": soft, "hard_kib": hard}
+                break
+    return {"limits": limits, "disk": disk}
+
+
+def _quota_usage(resources: dict, login: str) -> dict:
+    if not resources.get("ok"):
+        return {}
+    jobs = [job for job in resources["running_jobs"] if job["user"] == login]
+    return {qos: _resource_summary([job for job in jobs if job["qos"] == qos])
+            for qos in ("simple", "complex")}
+
+
 def _collect() -> None:
     global _prev
     node = socket.gethostname()
+    quota_key = None
+    quota_updated = 0.0
+    quota = {}
     while True:
         session = _session_public()
         if not session.get("token"):
@@ -534,6 +589,19 @@ def _collect() -> None:
                 except (ValueError, IndexError):
                     pass
         d["disks"] = disks
+        home = session.get("home", "")
+        home_disk = max(
+            (disk for disk in disks if home and
+             (home == disk["mount"] or home.startswith(disk["mount"].rstrip("/") + "/"))),
+            key=lambda disk: len(disk["mount"]), default=None,
+        )
+        mount = home_disk["mount"] if home_disk else ""
+        key = (session["token"], mount)
+        if key != quota_key or time.monotonic() - quota_updated >= 60:
+            quota = _quota_limits(mount)
+            quota_key = key
+            quota_updated = time.monotonic()
+        d["quota"] = {**quota, "shared": home_disk, "usage": _quota_usage(d["resources"], d["user"])}
 
         # memory — Linux: free -m; macOS: vm_stat
         d["mem"] = {}
@@ -607,6 +675,8 @@ def _collect() -> None:
                     })
         d["logins"] = logins
 
+        if _session_public().get("token") != session["token"]:
+            continue
         with _lock:
             _prev = {"run": run, "pnd": pnd}
             _cache.clear()

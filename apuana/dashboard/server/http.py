@@ -552,6 +552,8 @@ class Handler(BaseHTTPRequestHandler):
             session = _session_public()
             with _lock:
                 payload = dict(_cache)
+            if payload.get("user") != session.get("login"):
+                payload.pop("quota", None)
             if session.get("login"):
                 payload["user"] = session.get("login", "")
                 payload["node"] = session.get("host", SSH_HOST)

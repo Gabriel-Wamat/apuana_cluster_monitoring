@@ -232,6 +232,19 @@ class DesktopApi:
         return {"ok": True, "path": str(path), "error": ""}
 
 
+def keep_server_alive(port: int, closed: threading.Event) -> None:
+    """WebKit can suspend JavaScript timers while the window is hidden."""
+    try:
+        limit = int(os.environ.get(pc.IDLE_EXIT_ENV, pc.DEFAULT_IDLE_EXIT_SECONDS))
+    except ValueError:
+        return
+    if limit <= 0:
+        return
+    interval = min(60, limit / 3)
+    while not closed.wait(interval):
+        pc.fetch_health(port)
+
+
 def open_app_window(url: str, port: int, wait_for_ready: bool = True) -> bool:
     try:
         import webview
@@ -287,18 +300,17 @@ def open_app_window(url: str, port: int, wait_for_ready: bool = True) -> bool:
         if platform.system().lower() == "darwin":
             os.environ.pop("PYWEBVIEW_GUI", None)
 
+        closed = threading.Event()
+        threading.Thread(target=keep_server_alive, args=(port, closed), daemon=True).start()
+        callback = load_when_ready if needs_wait else None
         try:
-            if needs_wait:
-                webview.start(load_when_ready, **webview_kwargs)
-            else:
-                webview.start(**webview_kwargs)
-        except TypeError:
-            # Older pywebview without icon/storage arguments.
-            webview_kwargs.pop("icon", None)
-            if needs_wait:
-                webview.start(load_when_ready, **webview_kwargs)
-            else:
-                webview.start(**webview_kwargs)
+            try:
+                webview.start(callback, **webview_kwargs)
+            except TypeError:
+                webview_kwargs.pop("icon", None)
+                webview.start(callback, **webview_kwargs)
+        finally:
+            closed.set()
         return True
     except Exception as exc:
         log(f"pywebview window failed: {exc}")
