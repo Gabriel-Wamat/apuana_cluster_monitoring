@@ -57,7 +57,7 @@ from .runtime import (
     _set_session,
     connection_error_kind,
 )
-from .slurm import _cache, _job_gpu_payload, _job_info_payload, _lock, _normalize_job_id
+from .slurm import _job_gpu_payload, _job_info_payload, _normalize_job_id, _snapshot_for_session
 from .terminal import (
     _terminal_close_active,
     _terminal_event_payload,
@@ -550,10 +550,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             session = _session_public()
-            with _lock:
-                payload = dict(_cache)
-            if payload.get("user") != session.get("login"):
-                payload.pop("quota", None)
+            payload = _snapshot_for_session(session.get("token", ""))
             if session.get("login"):
                 payload["user"] = session.get("login", "")
                 payload["node"] = session.get("host", SSH_HOST)

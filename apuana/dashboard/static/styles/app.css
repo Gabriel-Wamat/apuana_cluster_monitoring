@@ -225,6 +225,7 @@ body[data-view="code"] .main{padding:18px 28px 52px}
 .chip-live::before{content:'';display:inline-block;width:6px;height:6px;
   border-radius:50%;background:var(--p);margin-right:6px;
   animation:pulse 2s ease-in-out infinite;vertical-align:middle}
+.chip-live.stale::before{background:var(--warn)}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
 .btn-refresh{height:32px;display:inline-flex;align-items:center;justify-content:center;
   padding:0 14px;background:var(--btn-primary-bg);

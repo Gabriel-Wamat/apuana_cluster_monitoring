@@ -511,6 +511,11 @@ def _quota_usage(resources: dict, login: str) -> dict:
             for qos in ("simple", "complex")}
 
 
+def _snapshot_for_session(token: str) -> dict:
+    with _lock:
+        return dict(_cache) if token and _prev.get("token") == token else {}
+
+
 def _collect() -> None:
     global _prev
     node = socket.gethostname()
@@ -545,8 +550,9 @@ def _collect() -> None:
 
         # deltas vs previous collection
         with _lock:
-            prev_run = _prev.get("run", run)
-            prev_pnd = _prev.get("pnd", pnd)
+            previous = _prev if _prev.get("token") == session["token"] else {}
+            prev_run = previous.get("run", run)
+            prev_pnd = previous.get("pnd", pnd)
         d["run"]       = run
         d["pnd"]       = pnd
         d["delta_run"] = run - prev_run
@@ -677,8 +683,10 @@ def _collect() -> None:
 
         if _session_public().get("token") != session["token"]:
             continue
+        d["collected_at"] = time.time()
+        d["ts"] = time.strftime("%H:%M:%S")
         with _lock:
-            _prev = {"run": run, "pnd": pnd}
+            _prev = {"run": run, "pnd": pnd, "token": session["token"]}
             _cache.clear()
             _cache.update(d)
         time.sleep(5)

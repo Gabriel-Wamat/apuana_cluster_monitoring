@@ -42,3 +42,8 @@ QOS=complex(35)
         run.side_effect = [(1, "", ""), (1, "nas:/home 120* 100 150 5days 2 0 0", "")]
         self.assertEqual(slurm._quota_limits("/home")["disk"],
                          dict(used_kib=120, soft_kib=100, hard_kib=150))
+
+    def test_snapshot_belongs_to_one_session_even_when_login_is_reused(self):
+        with patch.object(slurm, "_prev", {"token": "old"}), patch.object(slurm, "_cache", {"run": 2}):
+            self.assertEqual(slurm._snapshot_for_session("new"), {})
+            self.assertEqual(slurm._snapshot_for_session("old"), {"run": 2})

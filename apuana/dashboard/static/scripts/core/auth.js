@@ -23,7 +23,7 @@ function showInitialLoader(message, sub) {
 function hideInitialLoader() {
   if (!waitingForFirstData) return;
   const delay = Math.max(0, LOADER_MIN_MS - (Date.now() - _loaderShownAt)) + 1000;
-  if (_loaderHideTimer) clearTimeout(_loaderHideTimer);
+  if (_loaderHideTimer) return;
   _loaderHideTimer = setTimeout(() => {
     waitingForFirstData = false;
     _loaderHideTimer = null;
@@ -79,6 +79,9 @@ function forceAuthRequired() {
   sshAuth.loggedIn = false;
   sshAuth.validated = false;
   clusterDataReady = false;
+  _last = {};
+  for (const values of Object.values(hist)) values.length = 0;
+  renderQuota(null);
   clusterBootNoticeShown = false;
   if (_loaderHideTimer) {
     clearTimeout(_loaderHideTimer);
@@ -119,11 +122,12 @@ function isVpnFailure(code, detail) {
 }
 
 async function apiFetch(path, options = {}) {
+  const token = sshAuth.token;
   const headers = Object.assign({}, options.headers || {});
   if (sshAuth.token) headers['X-SSH-Token'] = _d3(sshAuth.token);
   const response = await fetch(path, Object.assign({}, options, {headers}));
   if (response.status === 401) {
-    forceAuthRequired();
+    if (token === sshAuth.token) forceAuthRequired();
     throw new Error('SSH login required');
   }
   return response;

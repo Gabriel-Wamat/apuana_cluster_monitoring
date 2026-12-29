@@ -43,17 +43,21 @@ function renderKpis(d) {
   const pendingResources = resources.pending || {};
   const loginLoad = resources.login_cpu || {};
 
-  pushHistoryValue('run', run);
-  pushHistoryValue('pnd', pnd);
-  pushHistoryValue('total', total);
-  pushHistoryValue('cpuRun', runningResources.cpus || 0);
-  pushHistoryValue('cpuPending', pendingResources.cpus || 0);
-  pushHistoryValue('requestedRam', mbToGiBValue(runningResources.mem_mb));
-  pushHistoryValue('loginRam', d.mem?.pct ?? 0);
-  pushHistoryValue('load1', loginLoad.load1 || 0);
-  pushHistoryValue('load5', loginLoad.load5 || 0);
-  pushHistoryValue('load15', loginLoad.load15 || 0);
-  pushHistoryValue('gpus', runningResources.gpus || 0);
+  const timestamp = d.collected_at || Date.now() / 1000;
+  if (hist.timestamps?.at(-1) !== timestamp) {
+    pushHistoryValue('timestamps', timestamp);
+    pushHistoryValue('run', run);
+    pushHistoryValue('pnd', pnd);
+    pushHistoryValue('total', total);
+    pushHistoryValue('cpuRun', runningResources.cpus || 0);
+    pushHistoryValue('cpuPending', pendingResources.cpus || 0);
+    pushHistoryValue('requestedRam', mbToGiBValue(runningResources.mem_mb));
+    pushHistoryValue('loginRam', d.mem?.pct ?? 0);
+    pushHistoryValue('load1', loginLoad.load1 || 0);
+    pushHistoryValue('load5', loginLoad.load5 || 0);
+    pushHistoryValue('load15', loginLoad.load15 || 0);
+    pushHistoryValue('gpus', runningResources.gpus || 0);
+  }
 
   const kpis = [
     { icon:'&Sigma;', lbl:'Running',   val:run,   delta:d.delta_run, hist:hist.run,   col:'var(--p)',       desc:'jobs executing' },
@@ -289,9 +293,10 @@ function renderQueuePerformance() {
   }
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
-  ctx.fillText(`-${(samples - 1) * 5}s`, box.left, box.bottom + 12);
+  const elapsed = hist.timestamps.at(-1) - hist.timestamps.at(-samples);
+  ctx.fillText(`-${Math.round(elapsed)}s`, box.left, box.bottom + 12);
   ctx.textAlign = 'right';
-  ctx.fillText('now', box.right, box.bottom + 12);
+  ctx.fillText('latest', box.right, box.bottom + 12);
   ctx.textAlign = 'center';
   ctx.fillText(config.yLabel, box.left + (box.right - box.left) / 2, box.top - 12);
   ctx.restore();
@@ -721,6 +726,25 @@ function updateNetworkChip(latencyMs) {
   chip.classList.add(value < 450 ? 'good' : value < 1200 ? 'warn' : 'slow');
 }
 
+function snapshotStatus(label) {
+  const chip = $('snapshot-status');
+  if (!chip) return;
+  chip.textContent = label;
+  chip.classList.toggle('stale', label !== 'Live');
+}
+
+function showSnapshotFailure(d) {
+  snapshotStatus('Retrying');
+  $('chip-node').textContent = clusterDataReady
+    ? `${_last.node} · Last update ${_last.ts}`
+    : 'Waiting for SLURM';
+  if (waitingForFirstData) hideInitialLoader();
+  if (!clusterDataReady && !clusterBootNoticeShown) {
+    showClusterBootNotice(d);
+    clusterBootNoticeShown = true;
+  }
+}
+
 /* render - called after every poll */
 function render(d) {
   d = d || {};
@@ -731,14 +755,17 @@ function render(d) {
 
   const clusterReady = isClusterBootReady(d);
   if (!clusterReady) {
-    clusterDataReady = false;
-    clusterBootNoticeShown = false;
+    if (d.ts || clusterDataReady || clusterBootNoticeShown) {
+      showSnapshotFailure(d);
+      return;
+    }
     syncTransferMeta(d);
     if (typeof renderUserSettings === 'function') renderUserSettings();
     keepClusterLoader(d);
     return;
   }
 
+  snapshotStatus('Live');
   clusterDataReady = true;
   clusterBootNoticeShown = false;
   _last = d;
@@ -811,26 +838,33 @@ function fetchJobGpu(forcedId) {
 }
 
 /* poll */
+let activePoll = null;
 async function poll() {
   if (!sshAuth.loggedIn || !sshAuth.token) {
     applyAuthUi();
     return;
   }
+  const token = sshAuth.token;
+  if (activePoll?.token === token) return;
+  const controller = new AbortController();
+  activePoll = {token, controller};
+  const timeout = setTimeout(() => controller.abort(), 12000);
   const startedAt = performance.now();
   try {
-    const response = await apiFetch('/api');
+    const response = await apiFetch('/api', {signal: controller.signal});
+    if (!response.ok) throw new Error('Dashboard unavailable');
     const data = await response.json();
+    if (token !== sshAuth.token) return;
     updateNetworkChip(performance.now() - startedAt);
     render(data);
-  } catch (_) {
+  } catch (error) {
+    if (token !== sshAuth.token) return;
+    console.warn('Dashboard update failed', error);
     updateNetworkChip(0);
-    if (sshAuth.loggedIn && sshAuth.token) {
-      showInitialLoader(
-        'Carregando dados do cluster...',
-        'Aguardando resposta do Apuana. Verifique a VPN do CIn se demorar.'
-      );
-    }
-    $('chip-node').textContent = 'Conectando ao Apuana...';
+    showSnapshotFailure({queue: {error: 'Local dashboard unavailable. Retrying automatically.'}});
+  } finally {
+    clearTimeout(timeout);
+    if (activePoll?.controller === controller) activePoll = null;
   }
 }
 
